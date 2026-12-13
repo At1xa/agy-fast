@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Claude Code: tools load up front instead of behind tool search (`src/protocol/mcp.ts`, `src/mcp-server-core.ts`, `src/utils/host-compat.ts`)**
+  - `tools/list` now sets `_meta["anthropic/alwaysLoad"] = true` on every tool when the MCP `clientInfo.name` is `claude-code`, so Claude Code no longer defers `agy-fast` tools. Set `AGY_FAST_ALWAYS_LOAD=0` to opt out (`1` forces it for any client). README documents `claude mcp add` and the `alwaysLoad` config fallback for older Claude Code versions.
+
 ## [0.3.5] - 2026-12-08
 
 ### Added
