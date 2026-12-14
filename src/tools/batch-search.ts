@@ -30,6 +30,7 @@ import {
   type TextFileEncoding,
   type WalkDirEntry,
 } from "../utils/fs-utils.js";
+import type { GitignoreRule } from "../utils/gitignore.js";
 import {
   computeWaterFillBudgets,
   DEFAULT_INLINE_MAX_BYTES,
@@ -94,6 +95,7 @@ interface QueryBudgetContext {
   walkTimeoutMs: number;
   walkMaxDirs: number;
   dirCache?: Map<string, Promise<WalkDirEntry[] | null>>;
+  ignoreCache?: Map<string, Promise<GitignoreRule[]>>;
 }
 
 function getRemainingMs(deadline: number): number {
@@ -1746,6 +1748,11 @@ async function runTextOrRegexWithNode(
       timeoutMs: walkRemainingMs,
       maxDirs: budget.walkMaxDirs,
       dirCache: budget.dirCache,
+      respectGitignore: true,
+      ignoreCache: budget.ignoreCache,
+      ignoreBoundaryRoot: baseCwd,
+      unignoreGitignoreDir:
+        rawGlob && !globNegated ? (dirName) => globTargetsDir(rawGlob, dirName) : undefined,
     });
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
@@ -2125,12 +2132,19 @@ async function runGlobQuery(
   }
 
   const scanLimit = Math.max(maxResults + 1, 2000);
+  const unignoreGitignoreDir = !pattern.startsWith("!")
+    ? (dirName: string) => globTargetsDir(pattern, dirName)
+    : undefined;
   const walked = await walkFiles(searchRoot, {
     maxFiles: scanLimit,
     includeHidden,
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs,
     dirCache: budget.dirCache,
+    respectGitignore: true,
+    ignoreCache: budget.ignoreCache,
+    ignoreBoundaryRoot: baseCwd,
+    unignoreGitignoreDir,
     fileFilter: (relPosix) => {
       if (!matchesType(relPosix)) return false;
       if (matcher.test(relPosix)) return true;
@@ -2162,6 +2176,10 @@ async function runGlobQuery(
       timeoutMs: fallbackRemainingMs,
       maxDirs: budget.walkMaxDirs,
       dirCache: budget.dirCache,
+      respectGitignore: true,
+      ignoreCache: budget.ignoreCache,
+      ignoreBoundaryRoot: baseCwd,
+      unignoreGitignoreDir,
       fileFilter: (relPosix) => {
         if (!matchesType(relPosix)) return false;
         const base = relPosix.split("/").pop() ?? relPosix;
@@ -2219,6 +2237,10 @@ async function runFuzzyQuery(
     return "(no files matched before scan budget reached — narrow 'path')";
   }
   const indexGen = getWorkspaceFileIndexGeneration();
+  const unignoreGitignoreDir =
+    rawGlob && !globNegated
+      ? (dirName: string) => globTargetsDir(rawGlob, dirName)
+      : undefined;
   const walked = isFileTarget
     ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false }
     : await walkFiles(searchRoot, {
@@ -2228,6 +2250,10 @@ async function runFuzzyQuery(
         timeoutMs: walkRemainingMs,
         maxDirs: budget.walkMaxDirs,
         dirCache: budget.dirCache,
+        respectGitignore: true,
+        ignoreCache: budget.ignoreCache,
+        ignoreBoundaryRoot: baseCwd,
+        unignoreGitignoreDir,
       });
   if (
     !isFileTarget &&
@@ -2243,6 +2269,7 @@ async function runFuzzyQuery(
         rootDir: searchRoot,
         realRootDir,
         includeHidden,
+        respectGitignore: true,
         files: walked.files,
         truncated: false,
         timedOut: false,
@@ -3651,6 +3678,9 @@ export async function runBatchSearch(
     walkMaxDirs,
     ...(walkQueryCount >= 2 || hasGlobFallbackCandidate
       ? { dirCache: new Map<string, Promise<WalkDirEntry[] | null>>() }
+      : {}),
+    ...(walkQueryCount >= 1
+      ? { ignoreCache: new Map<string, Promise<GitignoreRule[]>>() }
       : {}),
   };
 
