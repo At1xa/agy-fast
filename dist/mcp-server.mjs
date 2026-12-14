@@ -23432,6 +23432,7 @@ var McpStdioServer = class {
   onDrainExit;
   onWorkspaceRoots;
   shouldRequestRoots;
+  toolDefinitionMeta;
   onInitialize;
   sendToClient;
   clientSupportsRoots = false;
@@ -23452,6 +23453,7 @@ var McpStdioServer = class {
     this.onWorkspaceRoots = options.onWorkspaceRoots;
     this.shouldRequestRoots = options.shouldRequestRoots;
     this.onInitialize = options.onInitialize;
+    this.toolDefinitionMeta = options.toolDefinitionMeta;
     this.rootsTimeoutMs = typeof options.rootsTimeoutMs === "number" && Number.isFinite(options.rootsTimeoutMs) && options.rootsTimeoutMs > 0 ? Math.trunc(options.rootsTimeoutMs) : ROOTS_REQUEST_TIMEOUT_MS;
     this.maxFrameBytes = typeof options.maxFrameBytes === "number" && Number.isFinite(options.maxFrameBytes) && options.maxFrameBytes > 0 ? Math.trunc(options.maxFrameBytes) : MAX_FRAME_BYTES;
   }
@@ -23656,9 +23658,11 @@ var McpStdioServer = class {
       return { jsonrpc: "2.0", id, result: {} };
     }
     if (method === "tools/list") {
-      const definitions = [...this.tools.values()].map(
-        (t) => typeof t.definition === "function" ? t.definition() : t.definition
-      );
+      const extraMeta = this.toolDefinitionMeta?.();
+      const definitions = [...this.tools.values()].map((t) => {
+        const def = typeof t.definition === "function" ? t.definition() : t.definition;
+        return extraMeta ? { ...def, _meta: { ...def._meta, ...extraMeta } } : def;
+      });
       return { jsonrpc: "2.0", id, result: { tools: definitions } };
     }
     if (method === "resources/list") {
@@ -24575,6 +24579,12 @@ function isExplicitThirdPartyClient(rawName) {
   if (typeof rawName !== "string") return false;
   return EXPLICIT_THIRD_PARTY_CLIENT_RE.test(rawName.trim());
 }
+function shouldAlwaysLoadTools(clientName, env = process.env) {
+  const flag = env.AGY_FAST_ALWAYS_LOAD?.trim().toLowerCase();
+  if (flag === "0" || flag === "false" || flag === "off" || flag === "no") return false;
+  if (flag === "1" || flag === "true" || flag === "on" || flag === "yes") return true;
+  return typeof clientName === "string" && /^claude[-_\s]?code$/i.test(clientName.trim());
+}
 function parseSurfaceFromClientName(rawName) {
   if (typeof rawName !== "string") return null;
   const s = rawName.trim().toLowerCase();
@@ -25130,10 +25140,13 @@ function createAgyFastServer(options = {}) {
     }
     return { ok: true, value: { ...args, cwd: rawCwd } };
   };
+  let alwaysLoadTools = shouldAlwaysLoadTools(void 0, env);
   const server = new McpStdioServer({
     name: "agy-fast",
     version: SERVER_VERSION,
+    toolDefinitionMeta: () => alwaysLoadTools ? { "anthropic/alwaysLoad": true } : void 0,
     onInitialize: ({ clientInfo }) => {
+      alwaysLoadTools = shouldAlwaysLoadTools(clientInfo?.name, env);
       hostCompat = resolveHostCompat({
         clientInfo,
         env,

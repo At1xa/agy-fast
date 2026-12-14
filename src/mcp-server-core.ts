@@ -11,6 +11,7 @@ import {
 import {
   readSavedEditsFormatSync,
   resolveHostCompat,
+  shouldAlwaysLoadTools,
   type EditsFormatMode,
   type ResolvedHostCompat,
 } from "./utils/host-compat.js";
@@ -496,10 +497,15 @@ export function createAgyFastServer(
     return { ok: true, value: { ...args, cwd: rawCwd } as unknown as T };
   };
 
+  let alwaysLoadTools = shouldAlwaysLoadTools(undefined, env);
+
   const server = new McpStdioServer({
     name: "agy-fast",
     version: SERVER_VERSION,
+    toolDefinitionMeta: () =>
+      alwaysLoadTools ? { "anthropic/alwaysLoad": true } : undefined,
     onInitialize: ({ clientInfo }) => {
+      alwaysLoadTools = shouldAlwaysLoadTools(clientInfo?.name, env);
       hostCompat = resolveHostCompat({
         clientInfo,
         env,

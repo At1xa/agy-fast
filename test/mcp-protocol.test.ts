@@ -25,6 +25,7 @@ function buildCleanServerEnv(
   delete env.AGY_FAST_EDITS_FORMAT;
   delete env.AGY_FAST_SCHEMA_COMPAT;
   delete env.AGY_FAST_TOOLS;
+  delete env.AGY_FAST_ALWAYS_LOAD;
   delete env.AGY_FAST_CACHE_DIR;
   delete env.PLUGIN_ROOT;
   delete env.AGY_PLUGIN_ROOT;
@@ -266,6 +267,54 @@ describe("MCP Stdio Server end-to-end", () => {
     ).content[0]?.text;
     assert.match(outlineText ?? "", /## Outline: demo\.ts/);
     assert.match(outlineText ?? "", /\[function\] greet/);
+  });
+
+  it("marks tools/list entries anthropic/alwaysLoad only for Claude Code, with an env opt-out", async () => {
+    const listTools = async (
+      clientName: string,
+      env: Record<string, string | undefined> = {},
+    ) => {
+      const res = await sendMessagesToServer(
+        [
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-03-26",
+              capabilities: {},
+              clientInfo: { name: clientName, version: "2.0.0" },
+            },
+          },
+          { jsonrpc: "2.0", method: "notifications/initialized" },
+          { jsonrpc: "2.0", id: 2, method: "tools/list" },
+        ].map((m) => `${JSON.stringify(m)}\n`),
+        env,
+      );
+      assert.equal(res.code, 0);
+      const list = res.stdout
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l))
+        .find((r) => r.id === 2);
+      return list.result.tools as Array<{ name: string; _meta?: Record<string, unknown> }>;
+    };
+
+    const claudeTools = await listTools("claude-code");
+    assert.ok(claudeTools.length > 0);
+    for (const tool of claudeTools) {
+      assert.equal(tool._meta?.["anthropic/alwaysLoad"], true, tool.name);
+    }
+
+    for (const tool of await listTools("test")) {
+      assert.equal(tool._meta, undefined, tool.name);
+    }
+    for (const tool of await listTools("claude-code", { AGY_FAST_ALWAYS_LOAD: "0" })) {
+      assert.equal(tool._meta, undefined, tool.name);
+    }
+    for (const tool of await listTools("test", { AGY_FAST_ALWAYS_LOAD: "1" })) {
+      assert.equal(tool._meta?.["anthropic/alwaysLoad"], true, tool.name);
+    }
   });
 
   it("adapts apply_edits inputSchema dynamically by Antigravity surface/version and honors overrides", async () => {
