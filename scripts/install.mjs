@@ -1744,8 +1744,15 @@ async function isDirOnPath(dirPath, pathCompareSet) {
   return pathCompareSet.has(compare);
 }
 
-function getBinShimFileName(baseName) {
-  return process.platform === "win32" ? `${baseName}.cmd` : baseName;
+function getBinShimFileName(baseName, variant = "default") {
+  if (process.platform === "win32") {
+    return variant === "ps1" ? `${baseName}.ps1` : `${baseName}.cmd`;
+  }
+  return baseName;
+}
+
+function getBinShimVariants() {
+  return process.platform === "win32" ? ["cmd", "ps1"] : ["default"];
 }
 
 function escapePosixSingleQuoted(str) {
@@ -1828,6 +1835,159 @@ function renderWindowsCmdShim(targetScriptPath) {
   ].join("\r\n");
 }
 
+function toWindowsPs1StringExpr(str) {
+  const raw = String(str);
+  if (!/[^\x20-\x7e]/.test(raw)) {
+    return `'${raw.replace(/'/g, "''")}'`;
+  }
+  const parts = [];
+  let asciiBuf = "";
+  const flushAscii = () => {
+    if (asciiBuf) {
+      parts.push(`'${asciiBuf.replace(/'/g, "''")}'`);
+      asciiBuf = "";
+    }
+  };
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code <= 0x7e) {
+      asciiBuf += raw[i];
+    } else {
+      flushAscii();
+      parts.push(`[char]0x${code.toString(16).padStart(4, "0")}`);
+    }
+  }
+  flushAscii();
+  if (parts.length === 0) {
+    return "''";
+  }
+  if (!parts[0].startsWith("'")) {
+    parts.unshift("''");
+  }
+  return `(${parts.join(" + ")})`;
+}
+
+function decodeWindowsPs1StringExpr(expr) {
+  const trimmed = String(expr || "").trim();
+  const singleMatch = /^'((?:[^']|'')*)'$/.exec(trimmed);
+  if (singleMatch) {
+    return singleMatch[1].replace(/''/g, "'");
+  }
+  if (!trimmed.startsWith("(") || !trimmed.endsWith(")")) {
+    return null;
+  }
+  const inner = trimmed.slice(1, -1).trim();
+  const tokenRe = /'((?:[^']|'')*)'|\[char\]0x([0-9a-fA-F]{4})/g;
+  let out = "";
+  let pos = 0;
+  let matchedAny = false;
+  while (pos < inner.length) {
+    while (pos < inner.length && (inner[pos] === " " || inner[pos] === "\t")) pos++;
+    if (matchedAny) {
+      if (inner[pos] !== "+") return null;
+      pos++;
+      while (pos < inner.length && (inner[pos] === " " || inner[pos] === "\t")) pos++;
+    }
+    tokenRe.lastIndex = pos;
+    const m = tokenRe.exec(inner);
+    if (!m || m.index !== pos) return null;
+    matchedAny = true;
+    if (m[1] !== undefined) {
+      out += m[1].replace(/''/g, "'");
+    } else {
+      out += String.fromCharCode(Number.parseInt(m[2], 16));
+    }
+    pos = tokenRe.lastIndex;
+    while (pos < inner.length && (inner[pos] === " " || inner[pos] === "\t")) pos++;
+  }
+  return matchedAny ? out : null;
+}
+
+function isAbsoluteAnyPlatform(p) {
+  const s = String(p || "");
+  return path.isAbsolute(s) || /^[a-zA-Z]:[\\/]/.test(s) || s.startsWith("\\\\");
+}
+
+function renderWindowsPs1Shim(targetScriptPath, nodeExecutable = null) {
+  const raw = String(targetScriptPath);
+  if (/[\r\n\0]/.test(raw)) {
+    throw new Error(`Unsafe character in Windows PowerShell shim target path: ${raw}`);
+  }
+  const rawNode =
+    typeof nodeExecutable === "string" && nodeExecutable.trim() ? nodeExecutable.trim() : null;
+  if (rawNode && /[\r\n\0]/.test(rawNode)) {
+    throw new Error(`Unsafe character in Windows PowerShell shim node path: ${rawNode}`);
+  }
+  const pinNode = Boolean(rawNode && isAbsoluteAnyPlatform(rawNode));
+  const lines = [
+    `# ${BIN_SHIM_MARKER}`,
+    `# agy-fast-target: ${toAsciiJsonString(raw)}`,
+  ];
+  if (pinNode) {
+    lines.push(`$nodeBin = ${toWindowsPs1StringExpr(rawNode)}`);
+    lines.push("if (-not (Test-Path -LiteralPath $nodeBin)) { $nodeBin = 'node' }");
+  } else {
+    lines.push("$nodeBin = 'node'");
+  }
+  lines.push(`$target = ${toWindowsPs1StringExpr(raw)}`);
+  lines.push("if ($MyInvocation.ExpectingInput) {");
+  lines.push("  $OutputEncoding = [System.Text.UTF8Encoding]::new($false)");
+  lines.push("  $input | & $nodeBin $target @args");
+  lines.push("} else {");
+  lines.push("  & $nodeBin $target @args");
+  lines.push("}");
+  lines.push("exit $LASTEXITCODE");
+  lines.push("");
+  return lines.join("\r\n");
+}
+
+function isPowerShellExecutionPolicyPermissive(policy) {
+  const norm = String(policy || "").trim().toLowerCase();
+  return norm === "remotesigned" || norm === "unrestricted" || norm === "bypass";
+}
+
+function probeWindowsPowerShellExecutionPolicy({
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  const override = String(env.AGY_FAST_BIN_SHIM_PS1 || "").trim().toLowerCase();
+  if (override === "1" || override === "true" || override === "on") {
+    return { allowed: true, policy: "env-override", source: "env" };
+  }
+  if (override === "0" || override === "false" || override === "off") {
+    return { allowed: false, policy: "env-disabled", source: "env" };
+  }
+  if (platform !== "win32") {
+    return { allowed: false, policy: "non-windows", source: "platform" };
+  }
+  const systemRoot = env.SystemRoot || env.WINDIR || "C:\\Windows";
+  const winPs = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const psExe = fsSync.existsSync(winPs) ? winPs : "powershell.exe";
+  try {
+    const res = spawnSync(psExe, ["-NoProfile", "-Command", "Get-ExecutionPolicy"], {
+      env,
+      encoding: "utf8",
+      timeout: 3000,
+      windowsHide: true,
+    });
+    if (res.status === 0 && typeof res.stdout === "string") {
+      const policy =
+        res.stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean) || "";
+      return {
+        allowed: isPowerShellExecutionPolicyPermissive(policy),
+        policy: policy || "unknown",
+        source: "probe",
+      };
+    }
+  } catch {
+    // Fail safe: skip .ps1 shim if policy cannot be determined
+  }
+  return { allowed: false, policy: "unknown", source: "probe-error" };
+}
+
 function parseShimWrapper(content) {
   const lines = content.split(/\r?\n/).map((l) => l.trim());
   const hasMarker = lines.some(
@@ -1869,6 +2029,17 @@ function parseShimWrapper(content) {
     if (line.startsWith("exec node '") && line.endsWith("' \"$@\"")) {
       const inner = line.slice("exec node '".length, -"' \"$@\"".length);
       return { hasMarker: true, targetPath: inner.replace(/'\\''/g, "'") };
+    }
+    const psTargetMatch = /^\$target[ \t]*=[ \t]*(.+)$/.exec(line);
+    if (psTargetMatch) {
+      const decoded = decodeWindowsPs1StringExpr(psTargetMatch[1]);
+      if (decoded) {
+        return { hasMarker: true, targetPath: decoded };
+      }
+    }
+    const psInvokeMatch = /^&[ \t]+(?:\$nodeBin|node)[ \t]+'((?:[^']|'')+)'[ \t]+@args$/.exec(line);
+    if (psInvokeMatch) {
+      return { hasMarker: true, targetPath: psInvokeMatch[1].replace(/''/g, "'") };
     }
   }
   return { hasMarker: true, targetPath: null };
@@ -1912,8 +2083,8 @@ async function inspectPluginDirOwnership(pluginRoot) {
   return (await isDirSafe(pluginRoot)) ? "unknown-dir" : "missing";
 }
 
-async function inspectBinShim(binDir, spec) {
-  const fileName = getBinShimFileName(spec.name);
+async function inspectBinShim(binDir, spec, variant = "default") {
+  const fileName = getBinShimFileName(spec.name, variant);
   const shimPath = path.join(binDir, fileName);
   const stat = await lstatSafe(shimPath);
   if (!stat) {
@@ -2186,27 +2357,88 @@ async function installBinShims(resolvedPluginDir, opts) {
   const installed = [];
   const skipped = [];
   const targetPluginCompare = await canonicalizeEntryComparePath(resolvedPluginDir);
-  for (const spec of BIN_SHIM_SPECS) {
-    const targetScriptPath = path.join(resolvedPluginDir, spec.relTarget);
-    const targetStat = await statSafe(targetScriptPath);
-    if (!targetStat?.isFile()) {
-      throw new Error(`Cannot create bin shim '${spec.name}': missing ${targetScriptPath}`);
+  if (process.platform === "win32") {
+    const resolvedPs1Node = resolveNodeCommandForPlugin({
+      modeOrPath: opts.nodePath || "auto",
+    }).command;
+    const ps1NodeExecutable =
+      resolvedPs1Node && resolvedPs1Node !== "node" ? resolvedPs1Node : null;
+    const ps1Policy = probeWindowsPowerShellExecutionPolicy();
+    const eligibleForPs1 = [];
+    for (const spec of BIN_SHIM_SPECS) {
+      const targetScriptPath = path.join(resolvedPluginDir, spec.relTarget);
+      const targetStat = await statSafe(targetScriptPath);
+      if (!targetStat?.isFile()) {
+        throw new Error(`Cannot create bin shim '${spec.name}': missing ${targetScriptPath}`);
+      }
+      const existingCmd = await inspectBinShim(binDir, spec, "cmd");
+      if (existingCmd.status !== "absent" && !existingCmd.owned) {
+        skipped.push(existingCmd);
+        if (!opts.quiet) {
+          console.warn(
+            `Warning: skipped bin shim ${existingCmd.shimPath}: existing file or symlink is not managed by ${PLUGIN_NAME}.`,
+          );
+        }
+        continue;
+      }
+      await writeFileAtomically(existingCmd.shimPath, renderWindowsCmdShim(targetScriptPath));
+      installed.push({ name: existingCmd.fileName, path: existingCmd.shimPath, mode: "cmd" });
+      eligibleForPs1.push({ spec, targetScriptPath });
     }
-    const existing = await inspectBinShim(binDir, spec);
-    if (existing.status !== "absent" && !existing.owned) {
-      skipped.push(existing);
-      if (!opts.quiet) {
-        console.warn(
-          `Warning: skipped bin shim ${existing.shimPath}: existing file or symlink is not managed by ${PLUGIN_NAME}.`,
+    if (ps1Policy.allowed) {
+      for (const { spec, targetScriptPath } of eligibleForPs1) {
+        const existingPs1 = await inspectBinShim(binDir, spec, "ps1");
+        if (existingPs1.status !== "absent" && !existingPs1.owned) {
+          skipped.push(existingPs1);
+          if (!opts.quiet) {
+            console.warn(
+              `Warning: skipped bin shim ${existingPs1.shimPath}: existing file or symlink is not managed by ${PLUGIN_NAME}.`,
+            );
+          }
+          continue;
+        }
+        await writeFileAtomically(
+          existingPs1.shimPath,
+          renderWindowsPs1Shim(targetScriptPath, ps1NodeExecutable),
+        );
+        installed.push({ name: existingPs1.fileName, path: existingPs1.shimPath, mode: "ps1" });
+      }
+    } else if (eligibleForPs1.length > 0) {
+      for (const { spec } of eligibleForPs1) {
+        const existingPs1 = await inspectBinShim(binDir, spec, "ps1");
+        if (existingPs1.status !== "absent" && existingPs1.owned) {
+          try {
+            await fs.unlink(existingPs1.shimPath);
+          } catch (err) {
+            if (err?.code !== "ENOENT") {
+              throw err;
+            }
+          }
+        }
+      }
+      if (!opts.quiet && ps1Policy.source !== "env") {
+        console.log(
+          `Note: skipped PowerShell .ps1 shim(s) because ExecutionPolicy is ${ps1Policy.policy} (run 'Set-ExecutionPolicy RemoteSigned -Scope CurrentUser' and re-run --bin-shim for safe '|'/'&' regex args in PowerShell).`,
         );
       }
-      continue;
     }
-
-    if (process.platform === "win32") {
-      await writeFileAtomically(existing.shimPath, renderWindowsCmdShim(targetScriptPath));
-      installed.push({ name: existing.fileName, path: existing.shimPath, mode: "cmd" });
-    } else {
+  } else {
+    for (const spec of BIN_SHIM_SPECS) {
+      const targetScriptPath = path.join(resolvedPluginDir, spec.relTarget);
+      const targetStat = await statSafe(targetScriptPath);
+      if (!targetStat?.isFile()) {
+        throw new Error(`Cannot create bin shim '${spec.name}': missing ${targetScriptPath}`);
+      }
+      const existing = await inspectBinShim(binDir, spec);
+      if (existing.status !== "absent" && !existing.owned) {
+        skipped.push(existing);
+        if (!opts.quiet) {
+          console.warn(
+            `Warning: skipped bin shim ${existing.shimPath}: existing file or symlink is not managed by ${PLUGIN_NAME}.`,
+          );
+        }
+        continue;
+      }
       if ((targetStat.mode & 0o111) === 0) {
         await fs.chmod(targetScriptPath, 0o755);
       }
@@ -2264,12 +2496,14 @@ async function collectBinShimStatuses(targetDir, binShimDir = "") {
     if (!dirExists && !binShimDir) continue;
     const entries = [];
     if (dirExists) {
-      for (const spec of BIN_SHIM_SPECS) {
-        const info = await inspectBinShim(dir, spec);
-        const pluginCompare = info.pluginDir
-          ? await canonicalizeEntryComparePath(info.pluginDir)
-          : null;
-        entries.push({ ...info, pluginCompare });
+      for (const variant of getBinShimVariants()) {
+        for (const spec of BIN_SHIM_SPECS) {
+          const info = await inspectBinShim(dir, spec, variant);
+          const pluginCompare = info.pluginDir
+            ? await canonicalizeEntryComparePath(info.pluginDir)
+            : null;
+          entries.push({ ...info, pluginCompare });
+        }
       }
     }
     const owned = entries.filter((e) => e.owned);
@@ -2312,11 +2546,13 @@ async function findMatchingBinShims(targetPluginDir, binShimDir = "") {
   const matches = [];
   for (const dir of dirs) {
     if (!(await isDirSafe(dir))) continue;
-    for (const spec of BIN_SHIM_SPECS) {
-      const info = await inspectBinShim(dir, spec);
-      if (!info.owned || !info.pluginDir) continue;
-      if ((await canonicalizeEntryComparePath(info.pluginDir)) === targetCompare) {
-        matches.push({ ...info, binDir: dir });
+    for (const variant of getBinShimVariants()) {
+      for (const spec of BIN_SHIM_SPECS) {
+        const info = await inspectBinShim(dir, spec, variant);
+        if (!info.owned || !info.pluginDir) continue;
+        if ((await canonicalizeEntryComparePath(info.pluginDir)) === targetCompare) {
+          matches.push({ ...info, binDir: dir });
+        }
       }
     }
   }
@@ -6225,10 +6461,13 @@ export {
   getDefaultBinShimDirs,
   inspectBinShim,
   isInsideNodeModules,
+  isPowerShellExecutionPolicyPermissive,
   parseShimWrapper,
+  probeWindowsPowerShellExecutionPolicy,
   renderPosixShimWrapper,
   renderSessionStartHookCommand,
   renderWindowsCmdShim,
+  renderWindowsPs1Shim,
   resolveNodeCommandForPlugin,
   writeFileAtomically,
 };
