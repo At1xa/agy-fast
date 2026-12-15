@@ -332,10 +332,19 @@ export async function runReadSlices(
   input: ReadSlicesInput,
   outlineMode: "outline" | "skeleton" = "outline",
 ): Promise<{ text: string; isError: boolean }> {
+  // OpenAI strict-schema hosts (Codex / Pi) emit `null` for unused optional selectors.
+  // Ignore `null` sibling selectors when at least one non-null selector is provided, while
+  // keeping Antigravity's corrupted_literal guard intact if every provided selector is `null`.
+  const hasNonNullSelector =
+    (input?.outlines !== undefined && (input.outlines as unknown) !== null) ||
+    (input?.slices !== undefined && (input.slices as unknown) !== null) ||
+    (input?.lineRanges !== undefined && (input.lineRanges as unknown) !== null) ||
+    (input?.symbols !== undefined && (input.symbols as unknown) !== null);
+
   const corruptedItems: CorruptedItem[] = [];
   let outlines: string[] = [];
   let sliceFormatError: string | null = null;
-  if (input?.outlines !== undefined) {
+  if (input?.outlines !== undefined && (!hasNonNullSelector || (input.outlines as unknown) !== null)) {
     const parsedOutlines = parseMaybeStringOrJsonArray(input.outlines);
     if (!parsedOutlines.ok) {
       if (
@@ -412,7 +421,7 @@ export async function runReadSlices(
     return { path: filePath, ranges };
   };
 
-  if (input?.slices !== undefined) {
+  if (input?.slices !== undefined && (!hasNonNullSelector || (input.slices as unknown) !== null)) {
     const parsedSlices = parseMaybeJsonArray(input.slices);
     if (!parsedSlices.ok) {
       if (
@@ -490,7 +499,7 @@ export async function runReadSlices(
     }
   }
 
-  if (input?.lineRanges !== undefined) {
+  if (input?.lineRanges !== undefined && (!hasNonNullSelector || (input.lineRanges as unknown) !== null)) {
     const parsedSpecs = parseMaybeStringOrJsonArray(input.lineRanges);
     if (!parsedSpecs.ok) {
       if (
@@ -569,7 +578,7 @@ export async function runReadSlices(
     return { path: filePath, names };
   };
 
-  if (input?.symbols !== undefined) {
+  if (input?.symbols !== undefined && (!hasNonNullSelector || (input.symbols as unknown) !== null)) {
     const parsedSymbols = parseMaybeStringOrJsonArray(input.symbols);
     if (!parsedSymbols.ok) {
       if (
@@ -1338,7 +1347,7 @@ export async function runQuickOutline(
 
   const rawMode = rawInput?.mode;
   let mode: "outline" | "skeleton" = "outline";
-  if (rawMode !== undefined) {
+  if (rawMode !== undefined && rawMode !== null && rawMode !== "") {
     if (rawMode !== "outline" && rawMode !== "skeleton") {
       return {
         text: withValidationExample(

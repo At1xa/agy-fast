@@ -8288,6 +8288,9 @@ function normalizeEditHunk(rawHunk) {
     ok: true,
     hunk: {
       ...rawHunk,
+      ...rawHunk.startLine === null ? { startLine: void 0 } : {},
+      ...rawHunk.endLine === null ? { endLine: void 0 } : {},
+      ...rawHunk.replaceAll === null ? { replaceAll: void 0 } : {},
       target: targetRes.value,
       replacement: replacementRes.value
     }
@@ -8361,7 +8364,16 @@ ${summaryLines.join("\n")}`;
   return Buffer.byteLength(minimal, "utf8") <= maxBytes ? minimal : truncateWithByteNotice(minimal, maxBytes);
 }
 function formatBestEffortPartialResult(params) {
-  const { partialHeader, errors, summaryLines, noOpCount, dryRun, verifySkipped, maxBytes } = params;
+  const {
+    partialHeader,
+    errors,
+    summaryLines,
+    appliedPaths = [],
+    noOpCount,
+    dryRun,
+    verifySkipped,
+    maxBytes
+  } = params;
   const failedHeading = dryRun ? "Failed (correct these files and retry the full dry run):" : "Failed (retry all intended edits for these failed files; skip applied files):";
   const failedFull = `${failedHeading}
 - ${errors.join("\n- ")}`;
@@ -8416,6 +8428,26 @@ ${summaryLines.join("\n")}`;
       const omitted = summaryLines.length - keptLines.length;
       appliedSection = omitted > 0 ? `${appliedPrefix}${keptLines.join("\n")}
 ... (+${omitted} more applied file(s) omitted; total ${totalPhrase})` : `${appliedPrefix}${keptLines.join("\n")}`;
+    } else if (appliedPaths.length > 0) {
+      const compactPrefix = dryRun ? "Applied paths (valid): " : "Applied paths (skip on retry): ";
+      const keptPaths = [];
+      let pathBytes = Buffer.byteLength(compactPrefix, "utf8");
+      for (let i = 0; i < appliedPaths.length; i++) {
+        const p = appliedPaths[i];
+        const rem = appliedPaths.length - (i + 1);
+        const suffix = rem > 0 ? ` (+${rem} more)` : "";
+        const piece = keptPaths.length > 0 ? `, ${p}` : p;
+        const pieceBytes = Buffer.byteLength(piece, "utf8");
+        if (pathBytes + pieceBytes + Buffer.byteLength(suffix, "utf8") > remainingForApplied) {
+          break;
+        }
+        keptPaths.push(p);
+        pathBytes += pieceBytes;
+      }
+      if (keptPaths.length > 0) {
+        const rem = appliedPaths.length - keptPaths.length;
+        appliedSection = `${compactPrefix}${keptPaths.join(", ")}${rem > 0 ? ` (+${rem} more)` : ""}`;
+      }
     }
   }
   const assembled = joinSections(failedSection, appliedSection);
@@ -8833,7 +8865,10 @@ async function runApplyEdits(input) {
     }
     let normalizedHunks;
     const hunkAliasErrors = [];
-    if (rawEntry.hunks !== void 0) {
+    const normalizedCreate = rawEntry.create === null ? void 0 : rawEntry.create;
+    const normalizedOverwrite = rawEntry.overwrite === null ? void 0 : rawEntry.overwrite;
+    const ignoreStrictNullHunks = rawEntry.hunks === null && typeof normalizedCreate === "string";
+    if (rawEntry.hunks !== void 0 && !ignoreStrictNullHunks) {
       const parsedHunks = parseMaybeJsonArray(rawEntry.hunks);
       if (!parsedHunks.ok) {
         corruptedItems.push({
@@ -8868,11 +8903,12 @@ async function runApplyEdits(input) {
       if (hunkCorrupted) continue;
       normalizedHunks = resolvedHunks;
     }
+    const effectiveCreate = normalizedCreate === "" && Array.isArray(normalizedHunks) && normalizedHunks.length > 0 && normalizedOverwrite !== true ? void 0 : normalizedCreate;
     normalizedEdits.push({
       path: rawEntry.path,
       hunks: normalizedHunks,
-      create: rawEntry.create,
-      overwrite: rawEntry.overwrite,
+      create: effectiveCreate,
+      overwrite: normalizedOverwrite,
       ...hunkAliasErrors.length > 0 ? { hunkAliasErrors } : {}
     });
   }
@@ -8880,13 +8916,14 @@ async function runApplyEdits(input) {
     return corruptedEditsError(corruptedItems);
   }
   let validatedVerify = null;
-  if (input.verify !== void 0) {
-    if (typeof input.verify === "string") {
-      if (input.verify.trim()) {
-        validatedVerify = { command: input.verify };
+  const rawVerify = input.verify === null ? void 0 : input.verify;
+  if (rawVerify !== void 0) {
+    if (typeof rawVerify === "string") {
+      if (rawVerify.trim()) {
+        validatedVerify = { command: rawVerify };
       }
-    } else if (isPlainObject(input.verify)) {
-      const cmd = input.verify.command;
+    } else if (isPlainObject(rawVerify)) {
+      const cmd = rawVerify.command;
       if (typeof cmd !== "string" || !cmd.trim()) {
         return {
           text: withValidationExample(
@@ -8896,7 +8933,8 @@ async function runApplyEdits(input) {
           isError: true
         };
       }
-      if (input.verify.cwd !== void 0 && typeof input.verify.cwd !== "string") {
+      const rawVerifyCwd = rawVerify.cwd === null ? void 0 : rawVerify.cwd;
+      if (rawVerifyCwd !== void 0 && typeof rawVerifyCwd !== "string") {
         return {
           text: withValidationExample(
             "Validation failed (0 files modified):\n- 'verify.cwd' must be a string.",
@@ -8905,11 +8943,11 @@ async function runApplyEdits(input) {
           isError: true
         };
       }
-      const rawSpecTimeout = input.verify.timeoutSec;
+      const rawSpecTimeout = rawVerify.timeoutSec === null ? void 0 : rawVerify.timeoutSec;
       const parsedSpecTimeout = typeof rawSpecTimeout === "number" || typeof rawSpecTimeout === "string" && rawSpecTimeout.trim() !== "" ? Number(rawSpecTimeout) : void 0;
       validatedVerify = {
         command: cmd,
-        cwd: input.verify.cwd,
+        cwd: rawVerifyCwd,
         timeoutSec: parsedSpecTimeout !== void 0 && Number.isFinite(parsedSpecTimeout) ? parsedSpecTimeout : void 0
       };
     } else {
@@ -8922,7 +8960,8 @@ async function runApplyEdits(input) {
       };
     }
   }
-  if (input.diff !== void 0 && typeof input.diff !== "boolean") {
+  const rawDiff = input.diff === null ? void 0 : input.diff;
+  if (rawDiff !== void 0 && typeof rawDiff !== "boolean") {
     return {
       text: withValidationExample(
         "Validation failed (0 files modified):\n- 'diff' must be a boolean.",
@@ -8931,7 +8970,7 @@ async function runApplyEdits(input) {
       isError: true
     };
   }
-  const includeDiff = input.diff === true;
+  const includeDiff = rawDiff === true;
   const baseCwd = resolvePath(input.cwd || process.cwd());
   const allowOutsideCwd = isOutsideCwdWriteAllowed();
   const canonicalBaseCwd = await canonicalizeTargetPath(baseCwd);
@@ -9273,6 +9312,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
         partialHeader,
         errors,
         summaryLines,
+        appliedPaths: plans.map((p) => p.relPath),
         noOpCount,
         dryRun: Boolean(input.dryRun),
         verifySkipped: Boolean(!input.dryRun && validatedVerify),
@@ -17702,7 +17742,7 @@ var FILE_TYPE_GLOBS = {
   shell: ["*.sh", "*.bash", "*.zsh"]
 };
 function resolveFileTypeGlobs(fileType) {
-  if (fileType === void 0) return null;
+  if (fileType === void 0 || fileType === null) return null;
   if (typeof fileType !== "string") throw new Error("fileType must be a string");
   const key = fileType.trim().toLowerCase().replace(/^\./, "");
   if (!key) return null;
@@ -19663,6 +19703,17 @@ ${line.formatted}`);
   }
   return null;
 }
+var VALID_SEARCH_QUERY_TYPES = /* @__PURE__ */ new Set([
+  "text",
+  "regex",
+  "glob",
+  "fuzzy",
+  "git",
+  "symbol",
+  "related"
+]);
+var QuerySchemaError = class extends Error {
+};
 function wrapCustomFitWithPermNote(customFit, permNote) {
   if (!customFit || !permNote) return customFit;
   const noteBytes = Buffer.byteLength(permNote, "utf8");
@@ -19674,38 +19725,69 @@ function wrapCustomFitWithPermNote(customFit, permNote) {
     return fitted !== null ? `${fitted}${permNote}` : null;
   };
 }
-async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
+async function executeSingleQuery(rawQuery, index, baseCwd, useRg, budget) {
+  const rawRecord = rawQuery;
+  const query = {
+    ...rawQuery,
+    ...rawRecord.path === null ? { path: void 0 } : {},
+    ...rawRecord.cwd === null ? { cwd: void 0 } : {},
+    ...rawRecord.glob === null ? { glob: void 0 } : {},
+    ...rawRecord.fileType === null ? { fileType: void 0 } : {},
+    ...rawRecord.multiline === null ? { multiline: void 0 } : {},
+    ...rawRecord.enclosing === null ? { enclosing: void 0 } : {},
+    ...rawRecord.caseSensitive === null ? { caseSensitive: void 0 } : {},
+    ...rawRecord.outputMode === null || rawRecord.outputMode === "" ? { outputMode: void 0 } : {},
+    ...rawRecord.sortBy === null || rawRecord.sortBy === "" ? { sortBy: void 0 } : {},
+    ...rawRecord.contextLines === null ? { contextLines: void 0 } : {},
+    ...rawRecord.maxResults === null ? { maxResults: void 0 } : {}
+  };
   const pathStr = typeof query.path === "string" && query.path.trim() ? query.path.trim() : "";
   const cwdStr = typeof query.cwd === "string" && query.cwd.trim() ? query.cwd.trim() : "";
   const effectivePath = pathStr || cwdStr || void 0;
   const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${effectivePath ? ` (in ${effectivePath})` : ""}`;
   try {
     if (!query.pattern || typeof query.pattern !== "string") {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "Query 'pattern' must be a non-empty string",
           TOOL_VALIDATION_EXAMPLES.batch_search
         )
       );
     }
-    if (query.path !== void 0 && query.path !== null && typeof query.path !== "string") {
-      throw new Error(
+    if (query.path !== void 0 && typeof query.path !== "string") {
+      throw new QuerySchemaError(
         withValidationExample(
           "Query 'path' must be a string path",
           TOOL_VALIDATION_EXAMPLES.batch_search
         )
       );
     }
-    if (query.cwd !== void 0 && query.cwd !== null && typeof query.cwd !== "string") {
-      throw new Error(
+    if (query.cwd !== void 0 && typeof query.cwd !== "string") {
+      throw new QuerySchemaError(
         withValidationExample(
           "Query 'cwd' must be a string path",
           TOOL_VALIDATION_EXAMPLES.batch_search
         )
       );
     }
+    if (query.glob !== void 0 && typeof query.glob !== "string") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "Query 'glob' must be a string",
+          TOOL_VALIDATION_EXAMPLES.batch_search
+        )
+      );
+    }
+    if (query.fileType !== void 0 && typeof query.fileType !== "string") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "fileType must be a string",
+          TOOL_VALIDATION_EXAMPLES.batch_search
+        )
+      );
+    }
     if (query.multiline !== void 0 && typeof query.multiline !== "boolean") {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "multiline must be a boolean",
           TOOL_VALIDATION_EXAMPLES.batch_search
@@ -19713,15 +19795,23 @@ async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
       );
     }
     if (query.enclosing !== void 0 && typeof query.enclosing !== "boolean") {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "enclosing must be a boolean",
           TOOL_VALIDATION_EXAMPLES.batch_search
         )
       );
     }
+    if (query.caseSensitive !== void 0 && typeof query.caseSensitive !== "boolean") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "caseSensitive must be a boolean",
+          TOOL_VALIDATION_EXAMPLES.batch_search
+        )
+      );
+    }
     if (query.outputMode !== void 0 && !["content", "files_with_matches", "count"].includes(query.outputMode)) {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "Invalid outputMode",
           TOOL_VALIDATION_EXAMPLES.batch_search
@@ -19729,9 +19819,25 @@ async function executeSingleQuery(query, index, baseCwd, useRg, budget) {
       );
     }
     if (query.sortBy !== void 0 && !["path", "mtime"].includes(query.sortBy)) {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "Invalid sortBy",
+          TOOL_VALIDATION_EXAMPLES.batch_search
+        )
+      );
+    }
+    if (typeof query.type !== "string" || !VALID_SEARCH_QUERY_TYPES.has(query.type)) {
+      throw new QuerySchemaError(
+        withValidationExample(
+          `Unsupported query type: ${String(query.type)}`,
+          TOOL_VALIDATION_EXAMPLES.batch_search
+        )
+      );
+    }
+    if (query.type === "symbol" && !query.pattern.trim()) {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "Symbol 'pattern' must be a non-empty identifier",
           TOOL_VALIDATION_EXAMPLES.batch_search
         )
       );
@@ -19909,15 +20015,19 @@ ${formattedBody}${permNote}`;
         } : void 0
       };
     }
-    throw new Error(
+    throw new QuerySchemaError(
       withValidationExample(
         `Unsupported query type: ${String(query.type)}`,
         TOOL_VALIDATION_EXAMPLES.batch_search
       )
     );
   } catch (err) {
-    return { header, text: `${header}
-ERROR: ${err instanceof Error ? err.message : String(err)}` };
+    return {
+      header,
+      text: `${header}
+ERROR: ${err instanceof Error ? err.message : String(err)}`,
+      ...err instanceof QuerySchemaError ? { schemaError: true } : {}
+    };
   }
 }
 function parseSearchEngineMode(raw) {
@@ -20124,6 +20234,7 @@ ${formatFileMatches(
     }
     return renderFittedSections(targetMaxChars, targetMaxBytes);
   };
+  const allSchemaErrors = executed.length > 0 && executed.every((ex) => ex.schemaError === true);
   const initialFitted = renderFittedSections(maxChars, maxBytes);
   const wasTruncated = overBaseChars || overBaseBytes || initialFitted !== joined;
   if (wasTruncated) {
@@ -20147,14 +20258,14 @@ ${formatFileMatches(
         );
         const withFooter = `${reducedText}${footer}`;
         if (withFooter.length <= maxChars && Buffer.byteLength(withFooter, "utf8") <= maxBytes) {
-          return { text: withFooter, isError: false };
+          return { text: withFooter, isError: allSchemaErrors };
         }
       }
     }
   }
   return {
     text: renderWithOptionalTip(maxChars, maxBytes, wasTruncated),
-    isError: false
+    isError: allSchemaErrors
   };
 }
 function globTargetsDir(glob, dir) {
@@ -20423,10 +20534,11 @@ ${pickedLines.join("\n")}${packed.footer}`,
   };
 }
 async function runReadSlices(input, outlineMode = "outline") {
+  const hasNonNullSelector = input?.outlines !== void 0 && input.outlines !== null || input?.slices !== void 0 && input.slices !== null || input?.lineRanges !== void 0 && input.lineRanges !== null || input?.symbols !== void 0 && input.symbols !== null;
   const corruptedItems = [];
   let outlines = [];
   let sliceFormatError = null;
-  if (input?.outlines !== void 0) {
+  if (input?.outlines !== void 0 && (!hasNonNullSelector || input.outlines !== null)) {
     const parsedOutlines = parseMaybeStringOrJsonArray(input.outlines);
     if (!parsedOutlines.ok) {
       if (parsedOutlines.kind === "corrupted_literal" || input.outlines === null || typeof input.outlines === "boolean") {
@@ -20489,7 +20601,7 @@ async function runReadSlices(input, outlineMode = "outline") {
     });
     return { path: filePath, ranges };
   };
-  if (input?.slices !== void 0) {
+  if (input?.slices !== void 0 && (!hasNonNullSelector || input.slices !== null)) {
     const parsedSlices = parseMaybeJsonArray(input.slices);
     if (!parsedSlices.ok) {
       if (parsedSlices.kind === "corrupted_literal" || input.slices === null || typeof input.slices === "boolean") {
@@ -20562,7 +20674,7 @@ async function runReadSlices(input, outlineMode = "outline") {
       }
     }
   }
-  if (input?.lineRanges !== void 0) {
+  if (input?.lineRanges !== void 0 && (!hasNonNullSelector || input.lineRanges !== null)) {
     const parsedSpecs = parseMaybeStringOrJsonArray(input.lineRanges);
     if (!parsedSpecs.ok) {
       if (parsedSpecs.kind === "corrupted_literal" || input.lineRanges === null || typeof input.lineRanges === "boolean") {
@@ -20629,7 +20741,7 @@ async function runReadSlices(input, outlineMode = "outline") {
     }
     return { path: filePath, names };
   };
-  if (input?.symbols !== void 0) {
+  if (input?.symbols !== void 0 && (!hasNonNullSelector || input.symbols !== null)) {
     const parsedSymbols = parseMaybeStringOrJsonArray(input.symbols);
     if (!parsedSymbols.ok) {
       if (parsedSymbols.kind === "corrupted_literal" || input.symbols === null || typeof input.symbols === "boolean") {
@@ -21253,7 +21365,7 @@ async function runQuickOutline(input) {
   }
   const rawMode = rawInput?.mode;
   let mode = "outline";
-  if (rawMode !== void 0) {
+  if (rawMode !== void 0 && rawMode !== null && rawMode !== "") {
     if (rawMode !== "outline" && rawMode !== "skeleton") {
       return {
         text: withValidationExample(
@@ -21494,16 +21606,26 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   } catch {
     return { text: `Error: cwd does not exist: ${baseCwd}`, isError: true };
   }
-  if (input.failFast !== void 0 && typeof input.failFast !== "boolean") {
+  if (input.failFast !== void 0 && input.failFast !== null && typeof input.failFast !== "boolean") {
     return {
       text: "Error: 'failFast' must be a boolean.",
       isError: true
     };
   }
   const failFast = input.failFast === true;
+  const rawOutputMode = input.outputMode === null || input.outputMode === "" ? void 0 : input.outputMode;
+  if (rawOutputMode !== void 0 && rawOutputMode !== "compact" && rawOutputMode !== "full") {
+    return {
+      text: withValidationExample(
+        `Error: 'outputMode' must be "compact" or "full" (got ${JSON.stringify(rawOutputMode)}).`,
+        TOOL_VALIDATION_EXAMPLES.run_checks
+      ),
+      isError: true
+    };
+  }
   const concurrency = clampInt2(input.concurrency, 1, 8, 4);
   const defaultTimeoutSec = clampInt2(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
-  const outputMode = input.outputMode === "full" ? "full" : "compact";
+  const outputMode = rawOutputMode === "full" ? "full" : "compact";
   const maxChars = clampInt2(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8e3);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
   const normalized = [];

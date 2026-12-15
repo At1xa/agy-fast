@@ -60,6 +60,7 @@ const CONFIG_PREFERENCE_KEYS = [
   "editsFormat",
   "toolLoading",
   "toolProfile",
+  "rulesProfile",
   "nodePath",
   "spill",
 ];
@@ -899,6 +900,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   const savedEditsFormat = parseEditsFormat(cfg.editsFormat) || null;
   const savedToolLoading = parseToolLoadingValue(cfg.toolLoading) || null;
   const savedToolProfile = parseToolProfileValue(cfg.toolProfile) || null;
+  const savedRulesProfile = parseRulesProfileValue(cfg.rulesProfile) || null;
   const savedNodePath = parseNodePathValue(cfg.nodePath, env) || null;
   const savedSpill = parseSpillConfigValue(cfg.spill);
 
@@ -911,6 +913,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   const envEditsFormat = parseEditsFormat(env.AGY_FAST_EDITS_FORMAT);
   const envToolLoading = parseToolLoadingValue(env.AGY_FAST_TOOL_LOADING);
   const envToolProfile = parseToolProfileValue(env.AGY_FAST_PROFILE);
+  const envRulesProfile = parseRulesProfileValue(env.AGY_FAST_RULES_PROFILE);
   const envNodePath = parseNodePathValue(env.AGY_FAST_NODE_PATH, env);
   const rawEnvSpill = typeof env.AGY_FAST_SPILL === "string" ? env.AGY_FAST_SPILL.trim() : "";
   const envSpill = rawEnvSpill ? !SPILL_DISABLED_VALUES.has(rawEnvSpill.toLowerCase()) : null;
@@ -923,6 +926,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     editsFormat: savedEditsFormat,
     toolLoading: savedToolLoading,
     toolProfile: savedToolProfile,
+    rulesProfile: savedRulesProfile,
     ...(savedNodePath ? { nodePath: savedNodePath } : {}),
     spill: savedSpill,
   };
@@ -935,6 +939,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     editsFormat: envEditsFormat || savedEditsFormat || "auto",
     toolLoading: envToolLoading || savedToolLoading || "eager",
     toolProfile: envToolProfile || savedToolProfile || "full",
+    rulesProfile: envRulesProfile || savedRulesProfile || "default",
     ...(envNodePath || savedNodePath ? { nodePath: envNodePath || savedNodePath } : {}),
     spill: envSpill !== null ? envSpill : savedSpill !== null ? savedSpill : true,
   };
@@ -947,6 +952,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   if (envEditsFormat) envOverrides.editsFormat = "AGY_FAST_EDITS_FORMAT";
   if (envToolLoading) envOverrides.toolLoading = "AGY_FAST_TOOL_LOADING";
   if (envToolProfile) envOverrides.toolProfile = "AGY_FAST_PROFILE";
+  if (envRulesProfile) envOverrides.rulesProfile = "AGY_FAST_RULES_PROFILE";
   if (envNodePath) envOverrides.nodePath = "AGY_FAST_NODE_PATH";
   if (envSpill !== null) envOverrides.spill = "AGY_FAST_SPILL";
 
@@ -1074,6 +1080,7 @@ function parseArgs(argv) {
   let editsFormat = "";
   let toolLoading = "";
   let toolProfile = "";
+  let rulesProfile = "";
   let nodePath = "";
   let spill = null;
   let mcpHost = "";
@@ -1234,6 +1241,22 @@ function parseArgs(argv) {
         );
       }
       toolProfile = norm;
+    } else if (matchFlag(a, "--rules-profile")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--rules-profile",
+        false,
+        "Invalid value after --rules-profile (expected: default | compact)",
+      );
+      i = nextIdx;
+      const norm = parseRulesProfileValue(value);
+      if (!norm) {
+        throw new Error(
+          `Invalid value after --rules-profile '${value}' (expected: default | compact)`,
+        );
+      }
+      rulesProfile = norm;
     } else if (matchFlag(a, "--node-path")) {
       const { value, nextIdx } = consumeFlagValue(
         args,
@@ -1410,6 +1433,7 @@ function parseArgs(argv) {
     editsFormat,
     toolLoading,
     toolProfile,
+    rulesProfile,
     nodePath,
     spill,
     mcpHost,
@@ -1495,6 +1519,17 @@ function validateCommandOptions(opts) {
     );
   }
   if (
+    opts.rulesProfile &&
+    !["install", "update", "config", "mcp-config"].includes(opts.command)
+  ) {
+    throw new Error(
+      "--rules-profile is only supported with 'install', 'update', 'config', or 'mcp-config'.",
+    );
+  }
+  if (opts.command === "mcp-config" && opts.rulesProfile && !opts.printRules) {
+    throw new Error("--rules-profile with 'mcp-config' requires --rules.");
+  }
+  if (
     opts.nodePath &&
     !["install", "update", "config", "mcp-config"].includes(opts.command)
   ) {
@@ -1507,10 +1542,14 @@ function validateCommandOptions(opts) {
   }
   if (
     opts.reset &&
-    (configMutationFlags.length > 0 || opts.toolLoading || opts.toolProfile || opts.nodePath)
+    (configMutationFlags.length > 0 ||
+      opts.toolLoading ||
+      opts.toolProfile ||
+      opts.rulesProfile ||
+      opts.nodePath)
   ) {
     throw new Error(
-      "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --node-path, --spill).",
+      "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --rules-profile, --node-path, --spill).",
     );
   }
   if (opts.nodePath && opts.nodePath !== "auto" && opts.nodePath !== "node") {
@@ -1584,6 +1623,8 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --tool-loading eager|lazy     Configure MCP tool loading mode in mcp_config.json (default eager; use lazy on Antigravity ACP 1.5.25+)
   --profile full|readonly|minimal
                                 Configure enabled MCP tool preset (default full)
+  --rules-profile default|compact
+                                Configure always-on rules/AGENTS.md preset (default ~7.6 KB; compact ~2.3 KB)
   --node-path auto|node|<path>  Pin Node.js executable in copied configs (default auto)
   --spill on|off                Save >8.8 KB tool outputs to private spill cache (default on)
   --reset                       (config) Clear persisted preferences in config.json
@@ -2897,10 +2938,62 @@ function parseToolLoadingValue(raw) {
   return v === "eager" || v === "lazy" ? v : "";
 }
 
+const COMPACT_RULES_MARKER = "<!-- agy-fast:rules-profile=compact -->";
+
 function parseToolProfileValue(raw) {
   if (typeof raw !== "string") return "";
   const v = raw.trim().toLowerCase();
   return Object.prototype.hasOwnProperty.call(TOOL_PROFILES, v) ? v : "";
+}
+
+function parseRulesProfileValue(raw) {
+  if (typeof raw !== "string") return "";
+  const v = raw.trim().toLowerCase();
+  return v === "default" || v === "compact" ? v : "";
+}
+
+function detectInstalledRulesProfile(content) {
+  if (typeof content === "string" && content.includes(COMPACT_RULES_MARKER)) {
+    return "compact";
+  }
+  return "default";
+}
+
+function renderCompactPluginRules() {
+  return [
+    "# agy-fast Compact Rules",
+    COMPACT_RULES_MARKER,
+    "",
+    "Every extra round-trip replays context and adds ~1.1-1.5s cloud review per MCP/edit/shell call (`read_file` is local, ~7ms, 46 KB/800 lines). Minimize turns, batch work, keep outputs tight.",
+    "",
+    "## 1. Parallelism & Hygiene",
+    "- **Parallelize & reuse snapshot**: Issue independent reads/searches/checks in one turn. Reuse `[agy-fast startup snapshot]` instead of `ls`/`git status`. Merge shell probes into one compound or inline heredoc `run_command` (no write-then-run).",
+    "- **Avoid spills & empty turns**: Print counts/failure summaries (`git status --short && git diff --stat`). Read `Full output saved:` spill paths via ranged `read_file`/`batch_search`. Piggyback `update_steps` on real tool calls (never solo turns) and stop once checks pass.",
+    "",
+    "## 2. `agy-fast` Routing (8800B cap)",
+    'Call `mcp_agy-fast_fast_*` directly with brief `toolSummary` when eager (or `call_mcp_tool` with `ServerName: "agy-fast_fast"` when lazy; never read `mcp/agy-fast_fast/*.json`). Pass abs `cwd`; avoid 2 parallel calls to the same tool:',
+    '- **`batch_search`**: Pack `>=2` text/regex/symbol/related/glob/fuzzy/read-only git queries. Use `files_with_matches`/`count` for broad scans, `type: "symbol"` (`enclosing: true` for defs), `type: "related"` for importers/tests.',
+    '- **`quick_outline` + `read_file`**: Known-small `<=800`-line files (cap `<=3`, no `glob` fan-out) -> parallel whole `read_file`. Unknown/`>800`-line/`>=3` files -> `quick_outline(mode: "skeleton")` or `batch_search` first, then ranged `read_file` (`<=200` pinpoint, `400-800` contiguous; no re-reads). `read_slices` only for `symbols` or `<=120`-line slices.',
+    "- **`apply_edits`**: Pack `>=2` files, `>=2` hunks, or edit + `<=45s` `verify`. **Omit `startLine`/`endLine` on unique targets** (bounds only for duplicates). `bestEffort: true` for `>=3` files; skip in Plan Mode; 1 small edit -> `edit_file`. On nested corruption (`boolean`/`null`/empty `edits`), **do NOT retry**—fall back to `edit_file`/`write_file`.",
+    "- **`run_checks`**: Pack `>=2` independent non-interactive checks (`compact`, `CI=1`, `<=45s`). Single cmds / stdout probes -> `run_command`.",
+    "",
+    "## 3. Images & Subagents",
+    "- **`>150k` / bulk images**: Delegate image audits to a subagent returning text-only findings.",
+    '- **Subagents / Swarm**: Brief `quick_outline(mode: "skeleton")`/`batch_search` before large files + `agy-fast-mcp --cli <search|outline|slice|edit|check>`.',
+    "",
+    "> Personal overrides: `rules/AGENTS.local.md` (`---\\ntrigger: always_on\\n---`, preserved on updates).",
+    "",
+  ].join("\n");
+}
+
+async function resolveEffectiveRulesProfile(explicitOverride = "") {
+  const explicit = parseRulesProfileValue(explicitOverride);
+  if (explicit) return explicit;
+  const fromEnv = parseRulesProfileValue(process.env.AGY_FAST_RULES_PROFILE || "");
+  if (fromEnv) return fromEnv;
+  const cfgPath = path.join(getUpdaterCacheDir(), "config.json");
+  const cfg = (await readJsonSafe(cfgPath)) || {};
+  return parseRulesProfileValue(cfg.rulesProfile) || "default";
 }
 
 async function resolveEffectiveToolLoading(explicitOverride = "") {
@@ -3080,18 +3173,85 @@ async function applyNodeCommandToCopiedHooks(pluginDir, nodeCommand) {
   if (!changed) {
     return { applied: true, reason: null };
   }
-  const tmpPath = `${hooksPath}.tmp.${process.pid}.${Date.now()}`;
-  await fs.writeFile(tmpPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
+  await writeFileAtomically(hooksPath, `${JSON.stringify(cfg, null, 2)}\n`);
+  return { applied: true, reason: null };
+}
+
+async function applyRulesProfileToCopiedPluginDir(
+  pluginDir,
+  rulesProfile = "default",
+  { defaultSourcePath = null } = {},
+) {
+  const dirStat = await lstatSafe(pluginDir);
+  if (!dirStat) return { applied: false, reason: "missing" };
+  if (dirStat.isSymbolicLink()) return { applied: false, reason: "symlink" };
+  if (await pathExists(path.join(pluginDir, ".git"))) {
+    return { applied: false, reason: "git-clone" };
+  }
+  const effectiveProfile = parseRulesProfileValue(rulesProfile) || "default";
+  const rulesPath = path.join(pluginDir, "rules", "AGENTS.md");
+  const backupPath = path.join(pluginDir, "scripts", ".rules-default.md");
+  let currentContent = null;
   try {
-    await fs.rename(tmpPath, hooksPath);
+    currentContent = await fs.readFile(rulesPath, "utf8");
   } catch {
+    currentContent = null;
+  }
+
+  if (effectiveProfile === "compact") {
+    let defaultBackup = null;
+    if (defaultSourcePath) {
+      try {
+        const srcText = await fs.readFile(defaultSourcePath, "utf8");
+        if (detectInstalledRulesProfile(srcText) === "default") {
+          defaultBackup = srcText;
+        }
+      } catch {
+        // Fall back to existing file
+      }
+    }
+    if (defaultBackup === null && currentContent !== null && detectInstalledRulesProfile(currentContent) === "default") {
+      defaultBackup = currentContent;
+    }
+    if (defaultBackup !== null) {
+      await fs.mkdir(path.dirname(backupPath), { recursive: true });
+      await writeFileAtomically(backupPath, defaultBackup);
+    }
+    const compactContent = renderCompactPluginRules();
+    if (currentContent !== compactContent) {
+      await fs.mkdir(path.dirname(rulesPath), { recursive: true });
+      await writeFileAtomically(rulesPath, compactContent);
+    }
+    return { applied: true, reason: null, profile: "compact" };
+  }
+
+  // Restore default rules
+  let defaultContent = null;
+  for (const candidate of [defaultSourcePath, backupPath]) {
+    if (!candidate) continue;
     try {
-      await fs.copyFile(tmpPath, hooksPath);
-    } finally {
-      await fs.rm(tmpPath, { force: true }).catch(() => {});
+      const text = await fs.readFile(candidate, "utf8");
+      if (detectInstalledRulesProfile(text) === "default") {
+        defaultContent = text;
+        break;
+      }
+    } catch {
+      // Try next candidate
     }
   }
-  return { applied: true, reason: null };
+  if (defaultContent !== null) {
+    if (currentContent !== defaultContent) {
+      await fs.mkdir(path.dirname(rulesPath), { recursive: true });
+      await writeFileAtomically(rulesPath, defaultContent);
+    }
+    await fs.rm(backupPath, { force: true }).catch(() => {});
+    return { applied: true, reason: null, profile: "default" };
+  }
+  if (currentContent !== null && detectInstalledRulesProfile(currentContent) === "default") {
+    await fs.rm(backupPath, { force: true }).catch(() => {});
+    return { applied: true, reason: null, profile: "default" };
+  }
+  return { applied: false, reason: "missing-default-source", profile: "default" };
 }
 
 async function snapshotLocalRuleFiles(pluginDir) {
@@ -3565,6 +3725,11 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
       if (opts.effectiveNodeCommand) {
         await applyNodeCommandToCopiedHooks(isolated.pluginDir, opts.effectiveNodeCommand);
       }
+      if (opts.effectiveRulesProfile) {
+        await applyRulesProfileToCopiedPluginDir(isolated.pluginDir, opts.effectiveRulesProfile, {
+          defaultSourcePath: path.join(resolvedSrc, "rules", "AGENTS.md"),
+        });
+      }
       await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
       if (primaryLocalRules.length > 0) {
         seededFromPrimary = await restoreLocalRuleFiles(isolated.pluginDir, primaryLocalRules);
@@ -3595,6 +3760,11 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
       }
       if (opts.effectiveNodeCommand) {
         await applyNodeCommandToCopiedHooks(isolated.pluginDir, opts.effectiveNodeCommand);
+      }
+      if (opts.effectiveRulesProfile) {
+        await applyRulesProfileToCopiedPluginDir(isolated.pluginDir, opts.effectiveRulesProfile, {
+          defaultSourcePath: path.join(resolvedSrc, "rules", "AGENTS.md"),
+        });
       }
       await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
       if (primaryLocalRules.length > 0) {
@@ -4330,6 +4500,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     hookBytes: null,
     toolLoading: null,
     toolProfile: null,
+    rulesProfile: null,
     hostCompat: null,
     updater: null,
     agyValidated: null,
@@ -4494,6 +4665,20 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const effectiveEditsFormat = effective.editsFormat;
   const effectiveToolLoading = effective.toolLoading;
   const effectiveToolProfile = effective.toolProfile;
+  const effectiveRulesProfile = effective.rulesProfile;
+  let installedRulesContent = null;
+  try {
+    installedRulesContent = await fs.readFile(path.join(targetDir, "rules", "AGENTS.md"), "utf8");
+  } catch {
+    installedRulesContent = null;
+  }
+  const installedRulesProfile = detectInstalledRulesProfile(installedRulesContent);
+  const installedRulesBytes =
+    installedRulesContent !== null ? Buffer.byteLength(installedRulesContent, "utf8") : 0;
+  const installedRulesTokens =
+    installedRulesContent !== null ? estimateRuleTokens(installedRulesContent) : 0;
+  const rulesProfileMismatch =
+    installedRulesContent !== null && installedRulesProfile !== effectiveRulesProfile;
   const effectiveProfileTools = TOOL_PROFILES[effectiveToolProfile] || EXPECTED_MCP_TOOLS;
   const installedToolsMap =
     installedMcpCfg?.mcpServers?.fast?.tools &&
@@ -4605,6 +4790,15 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     configuredTools: [...mcpConfigTools],
     mismatch: profileMismatch,
     ...(envOverrides.toolProfile ? { envOverride: envOverrides.toolProfile } : {}),
+  };
+  report.rulesProfile = {
+    effective: effectiveRulesProfile,
+    saved: saved.rulesProfile,
+    installed: installedRulesProfile,
+    bytes: installedRulesBytes,
+    estimatedTokens: installedRulesTokens,
+    mismatch: rulesProfileMismatch,
+    ...(envOverrides.rulesProfile ? { envOverride: envOverrides.rulesProfile } : {}),
   };
   report.hostCompat = {
     editsFormat: effectiveEditsFormat,
@@ -4816,6 +5010,20 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       } else {
         console.log(
           `      Hint: run 'node "${installerScriptPath}" config --profile ${effectiveToolProfile}${targetFlag}' to sync mcp_config.json (currently ${installedDesc}).`,
+        );
+      }
+    }
+    console.log(
+      `  - Rules       : ${installedRulesProfile} (${formatByteSize(installedRulesBytes)}, ~${installedRulesTokens} est. tokens)${rulesProfileMismatch ? ` [configured: ${effectiveRulesProfile}]` : ""}${envOverrides.rulesProfile ? ` [env: ${envOverrides.rulesProfile}]` : ""}`,
+    );
+    if (rulesProfileMismatch) {
+      if (installKind === "symlink" || installKind === "git-clone") {
+        console.log(
+          `      Hint: rulesProfile='${effectiveRulesProfile}' differs from rules/AGENTS.md (${installKind} install is not rewritten automatically; reinstall as a copied install or use 'mcp-config --rules --rules-profile ${effectiveRulesProfile}').`,
+        );
+      } else {
+        console.log(
+          `      Hint: run 'node "${installerScriptPath}" config --rules-profile ${effectiveRulesProfile}${targetFlag}' to sync rules/AGENTS.md.`,
         );
       }
     }
@@ -5191,6 +5399,7 @@ async function runInstall(opts) {
   await assertSourceFilesPresent(resolvedSrc);
   const effectiveToolLoading = await resolveEffectiveToolLoading(opts.toolLoading);
   const effectiveToolProfile = await resolveEffectiveToolProfile(opts.toolProfile);
+  const effectiveRulesProfile = await resolveEffectiveRulesProfile(opts.rulesProfile);
   const effectiveNodePath = await resolveEffectiveNodePath(opts.nodePath);
   const prevMcpCfg = !sameDirectory && !opts.useLink
     ? await readJsonSafe(path.join(resolvedDst, "mcp_config.json"))
@@ -5207,6 +5416,7 @@ async function runInstall(opts) {
     ...opts,
     effectiveToolLoading,
     effectiveToolProfile,
+    effectiveRulesProfile,
     effectiveNodeCommand: resolvedNode.command,
   };
 
@@ -5278,6 +5488,9 @@ async function runInstall(opts) {
       resolvedNode.command,
     );
     await applyNodeCommandToCopiedHooks(resolvedDst, resolvedNode.command);
+    await applyRulesProfileToCopiedPluginDir(resolvedDst, effectiveRulesProfile, {
+      defaultSourcePath: path.join(resolvedSrc, "rules", "AGENTS.md"),
+    });
     const { restored } = await restoreLocalRuleFiles(resolvedDst, preservedLocalRules);
     if (!opts.quiet) {
       console.log(`Installed agy-fast to ${resolvedDst}`);
@@ -5295,6 +5508,11 @@ async function runInstall(opts) {
       if (effectiveToolProfile !== "full") {
         console.log(
           `Applied MCP tool profile: ${effectiveToolProfile} (${activeProfileTools.join(", ")}).`,
+        );
+      }
+      if (effectiveRulesProfile !== "default") {
+        console.log(
+          `Applied rules profile: ${effectiveRulesProfile} (rules/AGENTS.md).`,
         );
       }
       if (restored.length > 0) {
@@ -5343,6 +5561,7 @@ async function runInstall(opts) {
     opts.editsFormat ||
     opts.toolLoading ||
     opts.toolProfile ||
+    opts.rulesProfile ||
     opts.nodePath ||
     opts.spill !== null
   ) {
@@ -5356,6 +5575,7 @@ async function runInstall(opts) {
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
     if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.rulesProfile) patch.rulesProfile = opts.rulesProfile;
     if (opts.nodePath === "auto") deleteKeys.push("nodePath");
     else if (opts.nodePath) patch.nodePath = opts.nodePath;
     if (opts.spill !== null) patch.spill = opts.spill;
@@ -5431,6 +5651,7 @@ async function runConfig(opts) {
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
     if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.rulesProfile) patch.rulesProfile = opts.rulesProfile;
     if (opts.nodePath === "auto") deleteKeys.push("nodePath");
     else if (opts.nodePath) patch.nodePath = opts.nodePath;
     if (opts.spill !== null) patch.spill = opts.spill;
@@ -5525,6 +5746,33 @@ async function runConfig(opts) {
     }
   }
 
+  let appliedRulesProfileNote = "";
+  if (opts.rulesProfile || opts.reset) {
+    const targetRulesProfile = opts.rulesProfile || effective.rulesProfile;
+    const repoDefaultRules = path.join(REPO_ROOT, "rules", "AGENTS.md");
+    const rulesRes = await applyRulesProfileToCopiedPluginDir(resolvedDst, targetRulesProfile, {
+      defaultSourcePath: repoDefaultRules,
+    });
+    if (rulesRes.applied) {
+      const isGlobalTarget = !opts.isProject && !opts.isCustomTarget;
+      if (isGlobalTarget && !opts.skipAcp) {
+        const isolatedTargets = await discoverIsolatedPluginDirs(resolvedDst);
+        for (const iso of isolatedTargets) {
+          await applyRulesProfileToCopiedPluginDir(iso.pluginDir, targetRulesProfile, {
+            defaultSourcePath: repoDefaultRules,
+          });
+        }
+      }
+      appliedRulesProfileNote = `Applied rulesProfile='${targetRulesProfile}' to ${path.join(resolvedDst, "rules", "AGENTS.md")} (start a new session to take effect).`;
+    } else if (rulesRes.reason === "symlink" || rulesRes.reason === "git-clone") {
+      appliedRulesProfileNote = `${opts.reset ? "Reset" : "Saved"} rulesProfile='${targetRulesProfile}' in config.json (skipped rewriting ${resolvedDst}/rules/AGENTS.md because it is a ${rulesRes.reason}; reinstall as a copied install to switch bundled rules).`;
+    } else if (rulesRes.reason === "missing") {
+      appliedRulesProfileNote = `${opts.reset ? "Reset" : "Saved"} rulesProfile='${targetRulesProfile}' in config.json (plugin not yet installed at ${resolvedDst}; will apply on next install/update).`;
+    } else if (rulesRes.reason === "missing-default-source") {
+      appliedRulesProfileNote = `${opts.reset ? "Reset" : "Saved"} rulesProfile='${targetRulesProfile}' in config.json (could not find default rules backup; run 'install' or 'update --force' to restore default rules/AGENTS.md).`;
+    }
+  }
+
   let tagPinNote = "";
   if (clearedCustomRepo) {
     const statePath = await getUpdaterStatePath(resolvedDst);
@@ -5548,6 +5796,7 @@ async function runConfig(opts) {
       envOverrides,
       ...(Object.keys(invalidEnvOverrides).length > 0 ? { invalidEnvOverrides } : {}),
       ...(appliedToolLoadingNote ? { appliedToolLoadingNote } : {}),
+      ...(appliedRulesProfileNote ? { appliedRulesProfileNote } : {}),
       ...(tagPinNote ? { tagPinNote } : {}),
     };
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
@@ -5564,6 +5813,7 @@ async function runConfig(opts) {
     console.log(`  - editsFormat       : ${effective.editsFormat}${envNote("editsFormat")}`);
     console.log(`  - toolLoading       : ${effective.toolLoading}${envNote("toolLoading")}`);
     console.log(`  - toolProfile       : ${effective.toolProfile}${envNote("toolProfile")}`);
+    console.log(`  - rulesProfile      : ${effective.rulesProfile}${envNote("rulesProfile")}`);
     console.log(`  - nodePath          : ${effective.nodePath || "auto"}${envNote("nodePath")}`);
     console.log(
       `  - spill             : ${effective.spill ? "on (save >8.8 KB tool outputs to private cache)" : "off"}${envNote("spill")}`,
@@ -5585,6 +5835,9 @@ async function runConfig(opts) {
     }
     if (appliedToolLoadingNote) {
       console.log(`  ${appliedToolLoadingNote}`);
+    }
+    if (appliedRulesProfileNote) {
+      console.log(`  ${appliedRulesProfileNote}`);
     }
     if (tagPinNote) {
       console.log(`  ${tagPinNote}`);
@@ -5645,6 +5898,7 @@ async function runUpdate(opts) {
       opts.editsFormat ||
       opts.toolLoading ||
       opts.toolProfile ||
+      opts.rulesProfile ||
       opts.nodePath ||
       opts.spill !== null)
   ) {
@@ -5655,6 +5909,7 @@ async function runUpdate(opts) {
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
     if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.rulesProfile) patch.rulesProfile = opts.rulesProfile;
     if (opts.nodePath === "auto") deleteKeys.push("nodePath");
     else if (opts.nodePath) patch.nodePath = opts.nodePath;
     if (opts.spill !== null) patch.spill = opts.spill;
@@ -5801,9 +6056,17 @@ async function runUpdate(opts) {
         (existingMcpCmd !== "" && !isExecutableFileSync(existingMcpCmd)) ||
         (typeof existingHookCmd === "string" && /^node\s+/.test(existingHookCmd.trim())) ||
         (existingPinnedHookNode !== null && !isExecutableFileSync(existingPinnedHookNode)));
-    if (opts.toolLoading || opts.toolProfile || opts.nodePath || opts.force || needsAutoNodeHeal) {
+    if (
+      opts.toolLoading ||
+      opts.toolProfile ||
+      opts.rulesProfile ||
+      opts.nodePath ||
+      opts.force ||
+      needsAutoNodeHeal
+    ) {
       const effectiveMode = await resolveEffectiveToolLoading(opts.toolLoading);
       const effectiveProfile = await resolveEffectiveToolProfile(opts.toolProfile);
+      const effectiveRules = await resolveEffectiveRulesProfile(opts.rulesProfile);
       await applyToolLoadingToCopiedPluginDir(
         resolvedDst,
         effectiveMode,
@@ -5811,6 +6074,9 @@ async function runUpdate(opts) {
         resolvedUpdateNodeCommand,
       );
       await applyNodeCommandToCopiedHooks(resolvedDst, resolvedUpdateNodeCommand);
+      await applyRulesProfileToCopiedPluginDir(resolvedDst, effectiveRules, {
+        defaultSourcePath: path.join(REPO_ROOT, "rules", "AGENTS.md"),
+      });
     }
   }
 
@@ -5883,6 +6149,7 @@ async function runUpdate(opts) {
       const linkTargetCompare = toComparePath(linkTarget);
       const effectiveToolLoading = await resolveEffectiveToolLoading(opts.toolLoading);
       const effectiveToolProfile = await resolveEffectiveToolProfile(opts.toolProfile);
+      const effectiveRulesProfile = await resolveEffectiveRulesProfile(opts.rulesProfile);
       const effectiveNodeCommand =
         resolvedUpdateNodeCommand ||
         resolveNodeCommandForPlugin({ modeOrPath: effectiveNodePathForUpdate }).command;
@@ -5903,6 +6170,7 @@ async function runUpdate(opts) {
           !opts.force &&
           !opts.toolLoading &&
           !opts.toolProfile &&
+          !opts.rulesProfile &&
           !opts.nodePath &&
           (info.status === "ok" || info.status === "disabled") &&
           info.mode === "copied" &&
@@ -5910,13 +6178,19 @@ async function runUpdate(opts) {
           info.version === parsed.currentVersion;
         if (alreadySyncedCopy) {
           try {
-            const [primaryMcpBuf, isoMcpBuf, primaryHooksBuf, isoHooksBuf] = await Promise.all([
-              fs.readFile(path.join(linkTarget, "mcp_config.json")),
-              fs.readFile(path.join(isolated.pluginDir, "mcp_config.json")),
-              fs.readFile(path.join(linkTarget, "hooks.json")),
-              fs.readFile(path.join(isolated.pluginDir, "hooks.json")),
-            ]);
-            alreadySyncedCopy = primaryMcpBuf.equals(isoMcpBuf) && primaryHooksBuf.equals(isoHooksBuf);
+            const [primaryMcpBuf, isoMcpBuf, primaryHooksBuf, isoHooksBuf, primaryRulesBuf, isoRulesBuf] =
+              await Promise.all([
+                fs.readFile(path.join(linkTarget, "mcp_config.json")),
+                fs.readFile(path.join(isolated.pluginDir, "mcp_config.json")),
+                fs.readFile(path.join(linkTarget, "hooks.json")),
+                fs.readFile(path.join(isolated.pluginDir, "hooks.json")),
+                fs.readFile(path.join(linkTarget, "rules", "AGENTS.md")),
+                fs.readFile(path.join(isolated.pluginDir, "rules", "AGENTS.md")),
+              ]);
+            alreadySyncedCopy =
+              primaryMcpBuf.equals(isoMcpBuf) &&
+              primaryHooksBuf.equals(isoHooksBuf) &&
+              primaryRulesBuf.equals(isoRulesBuf);
           } catch {
             alreadySyncedCopy = false;
           }
@@ -5927,6 +6201,7 @@ async function runUpdate(opts) {
             useLink: false,
             effectiveToolLoading,
             effectiveToolProfile,
+            effectiveRulesProfile,
             effectiveNodeCommand,
           });
         }
@@ -6172,7 +6447,67 @@ function escapePosixDoubleQuoted(str) {
   return str.replace(/(["\\$`])/g, "\\$1");
 }
 
-function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
+function renderCompactGenericRulesTemplate(selectedTools, mcpEntryPosix) {
+  const enabled = new Set(selectedTools || EXPECTED_MCP_TOOLS);
+  const toolBullets = [];
+  if (enabled.has("batch_search")) {
+    toolBullets.push(
+      '- **Batch search (`batch_search`)**: Pack `>=2` text/regex/symbol/related/glob/fuzzy/read-only git queries into 1 call (start broad scans with `outputMode: "files_with_matches"`/`"count"`, use `type: "symbol"` with `enclosing: true` for definitions, and `type: "related"` for importers/tests).',
+    );
+  }
+  if (enabled.has("quick_outline") || enabled.has("read_slices")) {
+    const sliceHint = enabled.has("read_slices")
+      ? " Use `read_slices` only for targeted `symbols` or `<=120`-line slices."
+      : "";
+    toolBullets.push(
+      `- **Tiered file reading (\`quick_outline\` + native reads)**: For known files \`<=800\` lines (cap \`<=3\`, never blind fan-out after \`glob\`), read in parallel; for unknown-length / \`>800\`-line / \`>=3\` files, run \`quick_outline(mode: "skeleton")\` or search first, then read in \`300-600\`-line chunks (no repeated narrow slices or re-reads).${sliceHint}`,
+    );
+  }
+  if (enabled.has("apply_edits")) {
+    toolBullets.push(
+      "- **Atomic edits (`apply_edits`)**: Pack edits across `>=2` files or multiple hunks in 1 file into 1 call (**omit `startLine`/`endLine` on unique targets**; pass bounds only for duplicates; `bestEffort: true` for `>=3` files; skip in read-only plan modes). Keep single small edits on the native editor.",
+    );
+  }
+  if (enabled.has("run_checks")) {
+    toolBullets.push(
+      '- **Batch checks (`run_checks`)**: Pack `>=2` independent non-interactive checks (tests, builds, lints) into 1 call (default `compact`, `CI=1`, shared 150s budget). Keep single commands or full-stdout probes on the native shell.',
+    );
+  }
+  const cliMap = [
+    ["batch_search", "search"],
+    ["quick_outline", "outline"],
+    ["read_slices", "slice"],
+    ["apply_edits", "edit"],
+    ["run_checks", "check"],
+  ];
+  const cliSubcmds = cliMap.filter(([tool]) => enabled.has(tool)).map(([, sub]) => sub);
+  const cliLine =
+    cliSubcmds.length > 0
+      ? `- **Subagent/CLI fallback**: \`node "${escapePosixDoubleQuoted(mcpEntryPosix)}" --cli <${cliSubcmds.join("|")}> ...\` (supports \`--from-file\`/\`--file <json>\`).`
+      : null;
+
+  return [
+    "## Efficient Execution & `agy-fast` Routing (Compact)",
+    COMPACT_RULES_MARKER,
+    "",
+    "Every extra round-trip replays full context and adds latency. Minimize turns, batch same-kind work, and keep outputs compact.",
+    "",
+    "### 1. Parallelism & Output Discipline",
+    "- **Parallelize independent read-only ops**: Issue independent searches, reads, and checks in the same turn; combine fragmented shell probes into one compound or inline heredoc command (no temporary write-then-run scripts).",
+    "- **Avoid stdout spills & redundant turns**: Print counts, key lines, or failure summaries (`git status --short && git diff --stat` over full `git diff`). Read `Full output saved:` spill paths on demand. Finish immediately once final checks pass.",
+    "",
+    "### 2. `agy-fast` vs Native Tools (8800B UTF-8 cap)",
+    "Always pass absolute `cwd` when `roots/list` is unavailable, and avoid parallel calls to the same `agy-fast` tool in one turn:",
+    ...toolBullets,
+    ...(cliLine ? [cliLine] : []),
+    "",
+  ].join("\n");
+}
+
+function renderGenericRulesTemplate(selectedTools, mcpEntryPosix, rulesProfile = "default") {
+  if (parseRulesProfileValue(rulesProfile) === "compact") {
+    return renderCompactGenericRulesTemplate(selectedTools, mcpEntryPosix);
+  }
   const enabled = new Set(selectedTools || EXPECTED_MCP_TOOLS);
   const rows = [];
   if (enabled.has("quick_outline")) {
@@ -6357,7 +6692,9 @@ async function runMcpConfig(opts) {
     );
   }
   if (opts.printRules) {
-    process.stdout.write(renderGenericRulesTemplate(tools, entry.posix));
+    process.stdout.write(
+      renderGenericRulesTemplate(tools, entry.posix, opts.rulesProfile || "default"),
+    );
     return;
   }
   const snippetNodeCommand = opts.nodePath
@@ -6456,14 +6793,17 @@ function isDirectExecution() {
 }
 
 export {
+  detectInstalledRulesProfile,
   extractPinnedHookNodePath,
   extractSessionStartNodeArgs,
   getDefaultBinShimDirs,
   inspectBinShim,
   isInsideNodeModules,
   isPowerShellExecutionPolicyPermissive,
+  parseRulesProfileValue,
   parseShimWrapper,
   probeWindowsPowerShellExecutionPolicy,
+  renderCompactPluginRules,
   renderPosixShimWrapper,
   renderSessionStartHookCommand,
   renderWindowsCmdShim,

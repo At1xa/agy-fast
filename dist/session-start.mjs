@@ -3114,6 +3114,14 @@ function parseNodePathPreference(raw, env = process.env, platform = process.plat
   return path5.normalize(expanded);
 }
 
+// src/utils/rules-profile.ts
+function parseRulesProfile(raw) {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim().toLowerCase();
+  if (v === "default" || v === "compact") return v;
+  return null;
+}
+
 // src/utils/updater-core.ts
 var DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 var DEFAULT_CHECK_INTERVAL_HOURS = 4;
@@ -3239,11 +3247,10 @@ async function readJsonFile(filePath) {
   return null;
 }
 var tmpWriteSeq = 0;
-async function writeJsonAtomically(filePath, data) {
+async function writeTextAtomically(filePath, content) {
   await fs4.mkdir(path6.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${++tmpWriteSeq}`;
-  await fs4.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
-`, "utf8");
+  await fs4.writeFile(tmpPath, content, "utf8");
   try {
     await fs4.rename(tmpPath, filePath);
   } catch {
@@ -3254,6 +3261,10 @@ async function writeJsonAtomically(filePath, data) {
       });
     }
   }
+}
+async function writeJsonAtomically(filePath, data) {
+  await writeTextAtomically(filePath, `${JSON.stringify(data, null, 2)}
+`);
 }
 async function readUpdaterConfig(env = process.env) {
   const paths = getUpdaterPaths(env);
@@ -3299,6 +3310,9 @@ async function resolveUpdaterSettings(env = process.env) {
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
   const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";
+  const envRulesProfile = parseRulesProfile(env.AGY_FAST_RULES_PROFILE);
+  const cfgRulesProfile = parseRulesProfile(cfg.rulesProfile);
+  const rulesProfile = envRulesProfile ?? cfgRulesProfile ?? "default";
   const envNodePath = parseNodePathPreference(env.AGY_FAST_NODE_PATH, env);
   const cfgNodePath = parseNodePathPreference(cfg.nodePath, env);
   const nodePath = envNodePath || cfgNodePath || "auto";
@@ -3312,6 +3326,7 @@ async function resolveUpdaterSettings(env = process.env) {
     repoUrl,
     toolLoading,
     toolProfile,
+    rulesProfile,
     nodePath
   };
 }

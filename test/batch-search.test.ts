@@ -1915,7 +1915,7 @@ describe("batch_search", () => {
     const badQueryRes = await runBatchSearch({
       queries: [{ type: "unknown" as never, pattern: "foo" }],
     });
-    assert.equal(badQueryRes.isError, false);
+    assert.equal(badQueryRes.isError, true);
     assert.match(badQueryRes.text, /Example: \{"queries":/);
   });
 
@@ -3885,7 +3885,7 @@ describe("batch_search", () => {
       assert.doesNotMatch(sections[2]!, /\brow_1\b/);
       assert.doesNotMatch(sections[2]!, /\brow_55\b/);
 
-      // 2. Non-string path / cwd fails cleanly inside the query section instead of crashing
+      // 2. Non-string path / cwd fails cleanly with isError: true when every query is schema-invalid
       const badTypeRes = await runBatchSearch({
         cwd: dir,
         queries: [
@@ -3893,9 +3893,63 @@ describe("batch_search", () => {
           { type: "text", pattern: "BETA_KEY", path: { dir: "sub-b" } } as never,
         ],
       });
-      assert.equal(badTypeRes.isError, false);
+      assert.equal(badTypeRes.isError, true);
       assert.match(badTypeRes.text, /ERROR:.*Query 'cwd' must be a string path/);
       assert.match(badTypeRes.text, /ERROR:.*Query 'path' must be a string path/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects all-schema-invalid queries with isError=true (#206) and accepts OpenAI strict-schema null optionals (#237)", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-strict-schema-"));
+    try {
+      await fs.writeFile(path.join(dir, "sample.ts"), "export const STRICT_ALPHA = 1;\n", "utf8");
+
+      // #206 Sealmark robust-input probe: array item missing required 'type' must return isError: true
+      const missingType = await runBatchSearch({
+        cwd: dir,
+        queries: [{ pattern: "x" } as never],
+      });
+      assert.equal(missingType.isError, true);
+      assert.match(missingType.text, /Unsupported query type: undefined/);
+
+      // Mixed batch (1 schema-invalid + 1 valid) still returns valid results without failing the batch
+      const mixed = await runBatchSearch({
+        cwd: dir,
+        queries: [
+          { pattern: "x" } as never,
+          { type: "text", pattern: "STRICT_ALPHA" },
+        ],
+      });
+      assert.equal(mixed.isError, false);
+      assert.match(mixed.text, /STRICT_ALPHA/);
+
+      // #237 OpenAI strict-schema hosts (Codex / Pi) fill omitted optionals with null
+      const strictNulls = await runBatchSearch({
+        cwd: dir,
+        maxChars: null as unknown as number,
+        queries: [
+          {
+            type: "text",
+            pattern: "STRICT_ALPHA",
+            path: null,
+            cwd: null,
+            glob: null,
+            fileType: null,
+            multiline: null,
+            enclosing: null,
+            caseSensitive: null,
+            outputMode: null,
+            sortBy: null,
+            contextLines: null,
+            maxResults: null,
+          } as never,
+        ],
+      });
+      assert.equal(strictNulls.isError, false, strictNulls.text);
+      assert.match(strictNulls.text, /sample\.ts/);
+      assert.match(strictNulls.text, /STRICT_ALPHA/);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

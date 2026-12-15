@@ -4,6 +4,11 @@ import { existsSync as fsSyncExists, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
+import {
+  COMPACT_RULES_MARKER,
+  renderCompactPluginRules,
+} from "../src/utils/rules-profile.js";
 import { isSpillEnabled } from "../src/utils/spill.js";
 
 const INSTALL_SCRIPT = path.resolve(process.cwd(), "scripts", "install.mjs");
@@ -1773,6 +1778,7 @@ describe("installer", () => {
         editsFormat: "array",
         toolLoading: "lazy",
         toolProfile: "full",
+        rulesProfile: "default",
         spill: true,
       });
       assert.deepEqual(setJson.envOverrides, {});
@@ -1831,6 +1837,7 @@ describe("installer", () => {
         editsFormat: "auto",
         toolLoading: "eager",
         toolProfile: "full",
+        rulesProfile: "default",
         spill: true,
       });
       assert.deepEqual(JSON.parse(await fs.readFile(statePath, "utf8")), {
@@ -3932,6 +3939,131 @@ describe("installer", () => {
       assert.match(symText, /Warning: Antigravity ACP \(1\.5\.25\+\) may fail to load eager MCP tools/);
       assert.match(symText, /manually/);
       assert.doesNotMatch(symText, /config --tool-loading/);
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports --rules-profile default|compact across install, config, reset, doctor, env overrides, and mcp-config --rules (#194)", async () => {
+    const installerMod = (await import(pathToFileURL(INSTALL_SCRIPT).href)) as {
+      renderCompactPluginRules: () => string;
+    };
+    const compactText = installerMod.renderCompactPluginRules();
+    assert.equal(
+      compactText,
+      renderCompactPluginRules(),
+      "scripts/install.mjs and src/utils/rules-profile.ts compact templates must stay byte-identical",
+    );
+    const compactBytes = Buffer.byteLength(compactText, "utf8");
+    const defaultSource = await fs.readFile(path.resolve(process.cwd(), "rules", "AGENTS.md"), "utf8");
+    assert.ok(compactBytes <= 2_600, `Expected compact rules <= 2600 bytes, got ${compactBytes}`);
+    assert.ok(
+      compactBytes < Buffer.byteLength(defaultSource, "utf8") * 0.4,
+      "Compact rules must cut default rules footprint by >60%",
+    );
+    assert.ok(compactText.includes(COMPACT_RULES_MARKER));
+    assert.match(compactText, /quick_outline\(mode: "skeleton"\)/);
+    assert.match(compactText, /Omit `startLine`\/`endLine` on unique targets/);
+    assert.match(compactText, />150k/);
+    assert.match(compactText, /agy-fast-mcp --cli/);
+
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-rules-profile-"));
+    try {
+      const cacheDir = path.join(tmp, "cache");
+      const targetDir = path.join(tmp, "plugin");
+      const env = makeIsolatedEnv(tmp, {
+        AGY_FAST_CACHE_DIR: cacheDir,
+        AGY_FAST_RULES_PROFILE: undefined,
+      });
+
+      // 1. Install with --rules-profile compact writes compact AGENTS.md + default backup and passes doctor
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--target", targetDir, "--rules-profile", "compact", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      const installedCompact = await fs.readFile(path.join(targetDir, "rules", "AGENTS.md"), "utf8");
+      assert.equal(installedCompact, compactText);
+      const backupText = await fs.readFile(path.join(targetDir, "scripts", ".rules-default.md"), "utf8");
+      assert.equal(backupText, defaultSource);
+
+      const docCompact = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--target", targetDir, "--json"], {
+          env,
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(docCompact.ok, true);
+      assert.equal(docCompact.rulesProfile.installed, "compact");
+      assert.equal(docCompact.rulesProfile.effective, "compact");
+      assert.equal(docCompact.rulesProfile.mismatch, false);
+
+      // 2. config --rules-profile default restores full default rules in-place and cleans backup
+      const cfgDefaultOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--target", targetDir, "--rules-profile", "default", "--no-acp", "--json"],
+        { env, encoding: "utf8" },
+      );
+      const cfgDefault = JSON.parse(cfgDefaultOut);
+      assert.equal(cfgDefault.effective.rulesProfile, "default");
+      assert.equal(await fs.readFile(path.join(targetDir, "rules", "AGENTS.md"), "utf8"), defaultSource);
+      assert.equal(fsSyncExists(path.join(targetDir, "scripts", ".rules-default.md")), false);
+
+      // 3. config --rules-profile compact switches back, then config --reset restores default
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--target", targetDir, "--rules-profile=compact", "--no-acp", "--quiet"],
+        { env, encoding: "utf8" },
+      );
+      assert.equal(await fs.readFile(path.join(targetDir, "rules", "AGENTS.md"), "utf8"), compactText);
+
+      // Env override mismatch shows cleanly in doctor
+      const docEnvMismatch = JSON.parse(
+        execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--target", targetDir, "--json"], {
+          env: { ...env, AGY_FAST_RULES_PROFILE: "default" },
+          encoding: "utf8",
+        }),
+      );
+      assert.equal(docEnvMismatch.rulesProfile.installed, "compact");
+      assert.equal(docEnvMismatch.rulesProfile.effective, "default");
+      assert.equal(docEnvMismatch.rulesProfile.mismatch, true);
+      assert.equal(docEnvMismatch.rulesProfile.envOverride, "AGY_FAST_RULES_PROFILE");
+
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--target", targetDir, "--reset", "--no-acp", "--quiet"],
+        { env, encoding: "utf8" },
+      );
+      assert.equal(await fs.readFile(path.join(targetDir, "rules", "AGENTS.md"), "utf8"), defaultSource);
+
+      // 4. mcp-config --rules --rules-profile compact emits tailored compact generic rules
+      const genericCompact = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "mcp-config", "--rules", "--rules-profile", "compact", "--profile", "readonly", "--target", targetDir, "--quiet"],
+        { env, encoding: "utf8" },
+      );
+      assert.ok(genericCompact.includes(COMPACT_RULES_MARKER));
+      assert.match(genericCompact, /batch_search/);
+      assert.match(genericCompact, /quick_outline/);
+      assert.doesNotMatch(genericCompact, /apply_edits/);
+      assert.doesNotMatch(genericCompact, /run_checks/);
+
+      // 5. Reject --rules-profile with mcp-config when --rules is omitted, and reject invalid values
+      const missingRulesFlag = spawnSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "mcp-config", "--rules-profile", "compact"],
+        { env, encoding: "utf8" },
+      );
+      assert.notEqual(missingRulesFlag.status, 0);
+      assert.match(missingRulesFlag.stderr, /requires --rules/);
+
+      const invalidProfile = spawnSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "config", "--rules-profile", "turbo"],
+        { env, encoding: "utf8" },
+      );
+      assert.notEqual(invalidProfile.status, 0);
+      assert.match(invalidProfile.stderr, /expected: default \| compact/);
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }

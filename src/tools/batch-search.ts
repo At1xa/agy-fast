@@ -667,8 +667,8 @@ const FILE_TYPE_GLOBS: Record<string, string[]> = {
   shell: ["*.sh", "*.bash", "*.zsh"],
 };
 
-function resolveFileTypeGlobs(fileType?: string): string[] | null {
-  if (fileType === undefined) return null;
+function resolveFileTypeGlobs(fileType?: string | null): string[] | null {
+  if (fileType === undefined || fileType === null) return null;
   if (typeof fileType !== "string") throw new Error("fileType must be a string");
   const key = fileType.trim().toLowerCase().replace(/^\./, "");
   if (!key) return null;
@@ -3200,9 +3200,22 @@ function formatBudgetedContentSection(params: {
   return null;
 }
 
+const VALID_SEARCH_QUERY_TYPES = new Set<string>([
+  "text",
+  "regex",
+  "glob",
+  "fuzzy",
+  "git",
+  "symbol",
+  "related",
+]);
+
+class QuerySchemaError extends Error {}
+
 interface ExecutedQuerySection {
   text: string;
   header: string;
+  schemaError?: boolean;
   customFit?: (charBudget: number, byteBudget: number) => string | null;
   contentResult?: {
     files: FileMatches[];
@@ -3229,43 +3242,77 @@ function wrapCustomFitWithPermNote(
 }
 
 async function executeSingleQuery(
-  query: SearchQuery,
+  rawQuery: SearchQuery,
   index: number,
   baseCwd: string,
   useRg: boolean,
   budget: QueryBudgetContext,
 ): Promise<ExecutedQuerySection> {
+  // Normalize null optional fields emitted by OpenAI strict-schema hosts (e.g. Codex / Pi)
+  const rawRecord = rawQuery as unknown as Record<string, unknown>;
+  const query: SearchQuery = {
+    ...rawQuery,
+    ...(rawRecord.path === null ? { path: undefined } : {}),
+    ...(rawRecord.cwd === null ? { cwd: undefined } : {}),
+    ...(rawRecord.glob === null ? { glob: undefined } : {}),
+    ...(rawRecord.fileType === null ? { fileType: undefined } : {}),
+    ...(rawRecord.multiline === null ? { multiline: undefined } : {}),
+    ...(rawRecord.enclosing === null ? { enclosing: undefined } : {}),
+    ...(rawRecord.caseSensitive === null ? { caseSensitive: undefined } : {}),
+    ...(rawRecord.outputMode === null || rawRecord.outputMode === ""
+      ? { outputMode: undefined }
+      : {}),
+    ...(rawRecord.sortBy === null || rawRecord.sortBy === "" ? { sortBy: undefined } : {}),
+    ...(rawRecord.contextLines === null ? { contextLines: undefined } : {}),
+    ...(rawRecord.maxResults === null ? { maxResults: undefined } : {}),
+  };
   const pathStr = typeof query.path === "string" && query.path.trim() ? query.path.trim() : "";
   const cwdStr = typeof query.cwd === "string" && query.cwd.trim() ? query.cwd.trim() : "";
   const effectivePath = pathStr || cwdStr || undefined;
   const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${effectivePath ? ` (in ${effectivePath})` : ""}`;
   try {
     if (!query.pattern || typeof query.pattern !== "string") {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "Query 'pattern' must be a non-empty string",
           TOOL_VALIDATION_EXAMPLES.batch_search,
         ),
       );
     }
-    if (query.path !== undefined && query.path !== null && typeof query.path !== "string") {
-      throw new Error(
+    if (query.path !== undefined && typeof query.path !== "string") {
+      throw new QuerySchemaError(
         withValidationExample(
           "Query 'path' must be a string path",
           TOOL_VALIDATION_EXAMPLES.batch_search,
         ),
       );
     }
-    if (query.cwd !== undefined && query.cwd !== null && typeof query.cwd !== "string") {
-      throw new Error(
+    if (query.cwd !== undefined && typeof query.cwd !== "string") {
+      throw new QuerySchemaError(
         withValidationExample(
           "Query 'cwd' must be a string path",
           TOOL_VALIDATION_EXAMPLES.batch_search,
         ),
       );
     }
+    if (query.glob !== undefined && typeof query.glob !== "string") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "Query 'glob' must be a string",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (query.fileType !== undefined && typeof query.fileType !== "string") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "fileType must be a string",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
     if (query.multiline !== undefined && typeof query.multiline !== "boolean") {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "multiline must be a boolean",
           TOOL_VALIDATION_EXAMPLES.batch_search,
@@ -3273,15 +3320,23 @@ async function executeSingleQuery(
       );
     }
     if (query.enclosing !== undefined && typeof query.enclosing !== "boolean") {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "enclosing must be a boolean",
           TOOL_VALIDATION_EXAMPLES.batch_search,
         ),
       );
     }
+    if (query.caseSensitive !== undefined && typeof query.caseSensitive !== "boolean") {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "caseSensitive must be a boolean",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
     if (query.outputMode !== undefined && !["content", "files_with_matches", "count"].includes(query.outputMode)) {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "Invalid outputMode",
           TOOL_VALIDATION_EXAMPLES.batch_search,
@@ -3289,9 +3344,25 @@ async function executeSingleQuery(
       );
     }
     if (query.sortBy !== undefined && !["path", "mtime"].includes(query.sortBy)) {
-      throw new Error(
+      throw new QuerySchemaError(
         withValidationExample(
           "Invalid sortBy",
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (typeof query.type !== "string" || !VALID_SEARCH_QUERY_TYPES.has(query.type)) {
+      throw new QuerySchemaError(
+        withValidationExample(
+          `Unsupported query type: ${String(query.type)}`,
+          TOOL_VALIDATION_EXAMPLES.batch_search,
+        ),
+      );
+    }
+    if (query.type === "symbol" && !query.pattern.trim()) {
+      throw new QuerySchemaError(
+        withValidationExample(
+          "Symbol 'pattern' must be a non-empty identifier",
           TOOL_VALIDATION_EXAMPLES.batch_search,
         ),
       );
@@ -3507,14 +3578,18 @@ async function executeSingleQuery(
       };
     }
 
-    throw new Error(
+    throw new QuerySchemaError(
       withValidationExample(
         `Unsupported query type: ${String(query.type)}`,
         TOOL_VALIDATION_EXAMPLES.batch_search,
       ),
     );
   } catch (err) {
-    return { header, text: `${header}\nERROR: ${err instanceof Error ? err.message : String(err)}` };
+    return {
+      header,
+      text: `${header}\nERROR: ${err instanceof Error ? err.message : String(err)}`,
+      ...(err instanceof QuerySchemaError ? { schemaError: true } : {}),
+    };
   }
 }
 
@@ -3818,6 +3893,9 @@ export async function runBatchSearch(
     return renderFittedSections(targetMaxChars, targetMaxBytes);
   };
 
+  const allSchemaErrors =
+    executed.length > 0 && executed.every((ex) => ex.schemaError === true);
+
   const initialFitted = renderFittedSections(maxChars, maxBytes);
   const wasTruncated = overBaseChars || overBaseBytes || initialFitted !== joined;
 
@@ -3844,7 +3922,7 @@ export async function runBatchSearch(
           withFooter.length <= maxChars &&
           Buffer.byteLength(withFooter, "utf8") <= maxBytes
         ) {
-          return { text: withFooter, isError: false };
+          return { text: withFooter, isError: allSchemaErrors };
         }
       }
     }
@@ -3852,7 +3930,7 @@ export async function runBatchSearch(
 
   return {
     text: renderWithOptionalTip(maxChars, maxBytes, wasTruncated),
-    isError: false,
+    isError: allSchemaErrors,
   };
 }
 

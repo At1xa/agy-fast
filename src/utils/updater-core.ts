@@ -10,6 +10,12 @@ import {
   renderSessionStartHookCommand,
   resolveNodeCommandForPlugin,
 } from "./node-path.js";
+import {
+  COMPACT_RULES_MARKER,
+  parseRulesProfile,
+  renderCompactPluginRules,
+  type RulesProfile,
+} from "./rules-profile.js";
 
 export const DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 export const DEFAULT_GITHUB_SLUG = "INK-Q/agy-fast";
@@ -82,6 +88,7 @@ export interface UpdaterConfig {
   editsFormat?: "auto" | "array" | "string";
   toolLoading?: ToolLoadingMode;
   toolProfile?: ToolProfile;
+  rulesProfile?: RulesProfile;
   nodePath?: string;
 }
 
@@ -93,6 +100,7 @@ export interface ResolvedUpdaterSettings {
   repoUrl: string;
   toolLoading: ToolLoadingMode;
   toolProfile: ToolProfile;
+  rulesProfile: RulesProfile;
   nodePath: string;
 }
 
@@ -707,10 +715,10 @@ async function readJsonFile<T>(filePath: string): Promise<T | null> {
 
 let tmpWriteSeq = 0;
 
-async function writeJsonAtomically(filePath: string, data: unknown): Promise<void> {
+async function writeTextAtomically(filePath: string, content: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${++tmpWriteSeq}`;
-  await fs.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  await fs.writeFile(tmpPath, content, "utf8");
   try {
     await fs.rename(tmpPath, filePath);
   } catch {
@@ -721,6 +729,10 @@ async function writeJsonAtomically(filePath: string, data: unknown): Promise<voi
       await fs.rm(tmpPath, { force: true }).catch(() => {});
     }
   }
+}
+
+async function writeJsonAtomically(filePath: string, data: unknown): Promise<void> {
+  await writeTextAtomically(filePath, `${JSON.stringify(data, null, 2)}\n`);
 }
 
 export async function readUpdaterConfig(
@@ -932,6 +944,10 @@ export async function resolveUpdaterSettings(
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
   const toolProfile: ToolProfile = envToolProfile ?? cfgToolProfile ?? "full";
 
+  const envRulesProfile = parseRulesProfile(env.AGY_FAST_RULES_PROFILE);
+  const cfgRulesProfile = parseRulesProfile(cfg.rulesProfile);
+  const rulesProfile: RulesProfile = envRulesProfile ?? cfgRulesProfile ?? "default";
+
   const envNodePath = parseNodePathPreference(env.AGY_FAST_NODE_PATH, env);
   const cfgNodePath = parseNodePathPreference(cfg.nodePath, env);
   const nodePath = envNodePath || cfgNodePath || "auto";
@@ -947,6 +963,7 @@ export async function resolveUpdaterSettings(
     repoUrl,
     toolLoading,
     toolProfile,
+    rulesProfile,
     nodePath,
   };
 }
@@ -2032,7 +2049,26 @@ export async function runPluginUpdate(
         resolvedNode.command,
       );
       await applyNodeCommandToHooksConfig(stagingDir, resolvedNode.command);
+      let defaultRulesBackup: string | null = null;
+      if (settings.rulesProfile === "compact") {
+        const stagedRulesPath = path.join(stagingDir, "rules", "AGENTS.md");
+        try {
+          const stagedDefault = await fs.readFile(stagedRulesPath, "utf8");
+          if (!stagedDefault.includes(COMPACT_RULES_MARKER)) {
+            defaultRulesBackup = stagedDefault;
+          }
+        } catch {
+          // Ignore if staged rules file could not be read
+        }
+        await writeTextAtomically(stagedRulesPath, renderCompactPluginRules());
+      }
       await syncRuntimeFilesAtomically(stagingDir, pluginDir);
+      const backupPath = path.join(pluginDir, "scripts", ".rules-default.md");
+      if (settings.rulesProfile === "compact" && defaultRulesBackup !== null) {
+        await writeTextAtomically(backupPath, defaultRulesBackup);
+      } else if (settings.rulesProfile === "default") {
+        await fs.rm(backupPath, { force: true }).catch(() => {});
+      }
     }
 
     await writeUpdateState(

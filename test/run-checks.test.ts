@@ -4749,4 +4749,39 @@ describe("run_checks", () => {
       }
     }
   });
+
+  it("accepts OpenAI strict-schema null optionals (#237) and rejects invalid outputMode values", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-checks-strict-"));
+    try {
+      const nodeBin = JSON.stringify(process.execPath);
+      const res = await runChecks({
+        cwd: dir,
+        commands: [
+          {
+            name: null as unknown as string,
+            command: `${nodeBin} -e "console.log('STRICT_CHECK_OK')"`,
+            cwd: null as unknown as string,
+            timeoutSec: null as unknown as number,
+          },
+        ],
+        failFast: null as unknown as boolean,
+        outputMode: null as unknown as "compact",
+        concurrency: null as unknown as number,
+        timeoutSec: null as unknown as number,
+        maxChars: null as unknown as number,
+      });
+      assert.equal(res.isError, false, res.text);
+      assert.match(res.text, /Checks: 1\/1 passed/);
+
+      const badMode = await runChecks({
+        cwd: dir,
+        commands: [{ command: `${nodeBin} -e "console.log('x')"` }],
+        outputMode: "verbose" as unknown as "compact",
+      });
+      assert.equal(badMode.isError, true);
+      assert.match(badMode.text, /'outputMode' must be "compact" or "full"/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

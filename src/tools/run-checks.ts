@@ -367,7 +367,7 @@ export async function runChecks(
     return { text: `Error: cwd does not exist: ${baseCwd}`, isError: true };
   }
 
-  if (input.failFast !== undefined && typeof input.failFast !== "boolean") {
+  if (input.failFast !== undefined && (input.failFast as unknown) !== null && typeof input.failFast !== "boolean") {
     return {
       text: "Error: 'failFast' must be a boolean.",
       isError: true,
@@ -375,9 +375,21 @@ export async function runChecks(
   }
   const failFast = input.failFast === true;
 
+  const rawOutputMode = (input.outputMode as unknown) === null || (input.outputMode as unknown) === ""
+    ? undefined
+    : input.outputMode;
+  if (rawOutputMode !== undefined && rawOutputMode !== "compact" && rawOutputMode !== "full") {
+    return {
+      text: withValidationExample(
+        `Error: 'outputMode' must be "compact" or "full" (got ${JSON.stringify(rawOutputMode)}).`,
+        TOOL_VALIDATION_EXAMPLES.run_checks,
+      ),
+      isError: true,
+    };
+  }
   const concurrency = clampInt(input.concurrency, 1, 8, 4);
   const defaultTimeoutSec = clampInt(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
-  const outputMode = input.outputMode === "full" ? "full" : "compact";
+  const outputMode = rawOutputMode === "full" ? "full" : "compact";
   const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8_000);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
 

@@ -7,6 +7,10 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
+  COMPACT_RULES_MARKER,
+  renderCompactPluginRules,
+} from "../src/utils/rules-profile.js";
+import {
   buildGithubCompareUrl,
   buildGithubReleaseUrl,
   clearSkippedVersion,
@@ -2292,5 +2296,42 @@ rl.on("line", (line) => {
     });
     assert.equal(checkWithBoolConfig.status, "available");
     assert.equal(checkWithBoolConfig.latestVersion, "0.5.0");
+
+    // 4. rulesProfile resolves from config / AGY_FAST_RULES_PROFILE and persists across copied updates (#194)
+    const rulesSub = await makeSubEnv("rules-profile-update", {
+      AGY_FAST_REPO: sumBareUrl,
+    });
+    delete rulesSub.env.AGY_FAST_RULES_PROFILE;
+    const rulesCfgPaths = getUpdaterPaths(rulesSub.env);
+    await fs.mkdir(path.dirname(rulesCfgPaths.configFile), { recursive: true });
+    await fs.writeFile(
+      rulesCfgPaths.configFile,
+      JSON.stringify({ rulesProfile: "compact" }),
+      "utf8",
+    );
+    const resolvedCompact = await resolveUpdaterSettings(rulesSub.env);
+    assert.equal(resolvedCompact.rulesProfile, "compact");
+    const resolvedEnvDefault = await resolveUpdaterSettings({
+      ...rulesSub.env,
+      AGY_FAST_RULES_PROFILE: "default",
+    });
+    assert.equal(resolvedEnvDefault.rulesProfile, "default");
+
+    const updatedCompact = await runPluginUpdate({
+      pluginDir: rulesSub.pluginDir,
+      env: rulesSub.env,
+    });
+    assert.equal(updatedCompact.status, "updated", updatedCompact.message);
+    const afterRules = await fs.readFile(
+      path.join(rulesSub.pluginDir, "rules", "AGENTS.md"),
+      "utf8",
+    );
+    assert.equal(afterRules, renderCompactPluginRules());
+    assert.ok(afterRules.includes(COMPACT_RULES_MARKER));
+    const afterBackup = await fs.readFile(
+      path.join(rulesSub.pluginDir, "scripts", ".rules-default.md"),
+      "utf8",
+    );
+    assert.ok(!afterBackup.includes(COMPACT_RULES_MARKER));
   });
 });
