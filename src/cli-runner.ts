@@ -1359,7 +1359,7 @@ function isBatchSearchErrorSection(sec: string): boolean {
 
 export function shouldCliExitNonZero(
   tool: CliCanonicalTool,
-  result: { text: string; isError: boolean },
+  result: { text: string; isError: boolean; allSectionsFailed?: boolean },
 ): boolean {
   if (result.isError) return true;
   if (tool === "run_checks") {
@@ -1371,6 +1371,8 @@ export function shouldCliExitNonZero(
     return /(?:^|\n)Verify \[(?:FAIL|TIMEOUT|ERROR)\b/.test(result.text);
   }
   if (tool === "quick_outline" || tool === "read_slices") {
+    if (result.allSectionsFailed !== undefined) return result.allSectionsFailed;
+    // Keep the text fallback for callers supplying a plain MCP result.
     const sections = result.text
       .split(/(?=(?:^|\n)## (?:Outline|Skeleton|Slice|Symbols): )/)
       .map((s) => s.replace(/^\n+/, ""))

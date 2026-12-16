@@ -300,10 +300,14 @@ describe("MCP Stdio Server end-to-end", () => {
       return list.result.tools as Array<{ name: string; _meta?: Record<string, unknown> }>;
     };
 
-    const claudeTools = await listTools("claude-code");
-    assert.ok(claudeTools.length > 0);
-    for (const tool of claudeTools) {
-      assert.equal(tool._meta?.["anthropic/alwaysLoad"], true, tool.name);
+    for (const mode of ["array", "string"]) {
+      const claudeTools = await listTools("claude-code", { AGY_FAST_EDITS_FORMAT: mode });
+      assert.equal(claudeTools.length, 5);
+      for (const tool of claudeTools) {
+        assert.equal(tool._meta?.["anthropic/alwaysLoad"], true, tool.name);
+        const bytes = Buffer.byteLength(JSON.stringify(tool));
+        assert.ok(bytes <= 1280, `${tool.name} (${mode}) with alwaysLoad is ${bytes} B`);
+      }
     }
 
     for (const tool of await listTools("test")) {

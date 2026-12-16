@@ -146,7 +146,7 @@ function parsePnpmWorkspacePackages(raw: string): string[] {
         const inner = closeIdx === -1 ? inline.slice(1) : inline.slice(1, closeIdx);
         for (const item of inner.split(",")) {
           const val = unquoteYamlScalar(item);
-          if (val && !val.startsWith("!")) found.push(val);
+          if (val) found.push(val);
         }
         break;
       }
@@ -159,7 +159,7 @@ function parsePnpmWorkspacePackages(raw: string): string[] {
     const itemMatch = /^\s*-\s+(.+)$/.exec(line);
     if (itemMatch?.[1]) {
       const val = unquoteYamlScalar(itemMatch[1]);
-      if (val && !val.startsWith("!")) found.push(val);
+      if (val) found.push(val);
       continue;
     }
     // Next top-level YAML key terminates the `packages:` block.
@@ -171,7 +171,7 @@ function parsePnpmWorkspacePackages(raw: string): string[] {
 
 function sanitizeWorkspacePattern(rawPat: string): string | null {
   const trimmed = rawPat.trim().replace(/\\/g, "/");
-  if (!trimmed || trimmed.startsWith("!") || trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) {
+  if (!trimmed || /[\0\r\n]/.test(trimmed) || trimmed.startsWith("!") || trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) {
     return null;
   }
   let clean = trimmed;
@@ -1523,7 +1523,7 @@ async function detectManifestsInDir(
               ? ((pkg.workspaces as Record<string, unknown>).packages as unknown[])
               : [];
           const wsList = rawWs
-            .filter((x): x is string => typeof x === "string" && x.trim().length > 0 && !x.trim().startsWith("!"))
+            .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
             .map((x) => x.trim());
           if (wsList.length > 0) pkgJsonWorkspaces = wsList;
         }
@@ -1752,20 +1752,23 @@ async function formatWorkspacesAndPathsSummary(
   const resolvedWorkspace = path.resolve(workspaceDir);
 
   const rawWsPatterns = rootMeta.pkgWorkspaces ?? [];
-  const safeWsPatterns: string[] = [];
-  const seenWs = new Set<string>();
+  const includes = new Set<string>();
+  const excludes: string[] = [];
   for (const rawPat of rawWsPatterns) {
-    const clean = sanitizeWorkspacePattern(rawPat);
-    if (clean && !seenWs.has(clean)) {
-      seenWs.add(clean);
-      safeWsPatterns.push(clean);
-    }
+    const negative = rawPat.startsWith("!");
+    const clean = sanitizeWorkspacePattern(negative ? rawPat.slice(1) : rawPat);
+    if (!clean) continue;
+    if (negative) excludes.push("/" + clean);
+    else includes.add(clean);
   }
+  // Workspace exclusions are root-relative and apply to every positive pattern.
+  // Compile once using the bounded segment matcher already used by Layout.
+  const exclusions = parseGitignoreRules(excludes.join("\n"), "");
+  const safeWsPatterns = [...includes].filter((p) => p.includes("*") || !isGitignored(p, true, exclusions));
 
   let wsDetails: string[] = [];
   if (safeWsPatterns.length > 0) {
-    let pkgCount = 0;
-    const samplePkgDirs: string[] = [];
+    const pkgDirs = new Set<string>();
     for (const clean of safeWsPatterns.slice(0, 4)) {
       if (performance.now() >= deadlineMs) break;
       const simpleGlob = /^([^/*]+)\/\*$/.exec(clean);
@@ -1779,26 +1782,22 @@ async function formatWorkspacesAndPathsSummary(
               (e) => e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules",
             )
             .sort((a, b) => a.name.localeCompare(b.name));
-          pkgCount += subDirs.length;
           for (const d of subDirs) {
-            if (samplePkgDirs.length < 3) {
-              const childAbs = path.resolve(resolvedWorkspace, simpleGlob[1], d.name);
-              if (isStrictlyInsideDir(childAbs, resolvedWorkspace)) {
-                samplePkgDirs.push(childAbs);
-              }
-            }
+            if (performance.now() >= deadlineMs) break;
+            const rel = `${simpleGlob[1]}/${d.name}`;
+            if (!isGitignored(rel, true, exclusions)) pkgDirs.add(rel);
           }
         }
       } else if (!clean.includes("*")) {
         const directAbs = path.resolve(resolvedWorkspace, clean);
         if (!isStrictlyInsideDir(directAbs, resolvedWorkspace)) continue;
-        pkgCount += 1;
-        if (samplePkgDirs.length < 3) {
-          samplePkgDirs.push(directAbs);
-        }
+        const stat = await raceWithDeadline(fs.lstat(directAbs), deadlineMs);
+        if (stat.ok && stat.value.isDirectory()) pkgDirs.add(clean);
       }
     }
 
+    const pkgCount = pkgDirs.size;
+    const samplePkgDirs = [...pkgDirs].slice(0, 3).map((rel) => path.resolve(resolvedWorkspace, rel));
     const scopes = new Map<string, number>();
     if (samplePkgDirs.length > 0 && performance.now() < deadlineMs) {
       const realWsRes = await raceWithDeadline(fs.realpath(resolvedWorkspace), deadlineMs);

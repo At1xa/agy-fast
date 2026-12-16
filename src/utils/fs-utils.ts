@@ -501,6 +501,10 @@ export interface WalkOptions {
   maxDirCacheEntries?: number;
   /** Respect `.gitignore`, `.ignore`, `.rgignore`, and `.git/info/exclude` during traversal. */
   respectGitignore?: boolean;
+  /** Like rg, only apply .gitignore inside a repository. .ignore and .rgignore always apply. */
+  requireGitForGitignore?: boolean;
+  /** An explicit positive glob can select an ignored file in a visible directory. */
+  fileFilterOverridesIgnore?: boolean;
   /** Optional per-call cache of parsed ignore files shared across concurrent walks. */
   ignoreCache?: Map<string, Promise<GitignoreRule[]>>;
   /** Optional ancestor boundary (e.g. `cwd`) for non-git `.ignore`/`.rgignore` inheritance. */
@@ -739,10 +743,11 @@ export async function walkFiles(
     }
   };
 
+  type IgnoreMode = "off" | "non-git" | "all";
   interface DirScanResult {
     status: "scanned" | "eacces" | "error" | "dirs_limit" | "timed_out" | "stopped";
     localFiles: string[];
-    subdirs: Array<{ abs: string; rel: string; bypassGitignore: boolean }>;
+    subdirs: Array<{ abs: string; rel: string; ignoreMode: IgnoreMode }>;
     activeRules: readonly GitignoreRule[];
   }
 
@@ -753,13 +758,14 @@ export async function walkFiles(
   };
 
   let gitignoreRootPrefix = "";
+  let initialIgnoreMode: IgnoreMode = "off";
   let initialIgnoreRules: readonly GitignoreRule[] = [];
 
   const scanDir = async (
     dir: string,
     relDir: string,
     inheritedRules: readonly GitignoreRule[],
-    bypassGitignore: boolean,
+    ignoreMode: IgnoreMode,
   ): Promise<DirScanResult> => {
     const readRes = await readDirBounded(dir);
     if (readRes.status !== "scanned") {
@@ -771,9 +777,10 @@ export async function walkFiles(
     const entries = readRes.entries;
 
     let activeRules = inheritedRules;
-    if (respectGitignore && !bypassGitignore) {
+    if (ignoreMode !== "off") {
       const presentIgnoreFiles = new Set<string>();
       for (const entry of entries) {
+        if (entry.name === ".git") ignoreMode = "all";
         if (
           (entry.isFile || entry.isSymbolicLink) &&
           (entry.name === ".gitignore" || entry.name === ".ignore" || entry.name === ".rgignore")
@@ -781,6 +788,7 @@ export async function walkFiles(
           presentIgnoreFiles.add(entry.name);
         }
       }
+      if (ignoreMode === "non-git") presentIgnoreFiles.delete(".gitignore");
       if (presentIgnoreFiles.size > 0) {
         const dirBase = gitignoreRootPrefix
           ? relDir
@@ -798,7 +806,7 @@ export async function walkFiles(
     }
 
     const localFiles: string[] = [];
-    const subdirs: Array<{ abs: string; rel: string; bypassGitignore: boolean }> = [];
+    const subdirs: DirScanResult["subdirs"] = [];
     for (const entry of entries) {
       const name = entry.name;
       if (!includeHidden && name.startsWith(".")) {
@@ -809,24 +817,23 @@ export async function walkFiles(
       const relPosix = relDir ? `${relDir}/${name}` : name;
       if (entry.isDirectory) {
         if (ignoreDirs.has(name)) continue;
-        let childBypass = bypassGitignore;
+        let childMode = ignoreMode;
         if (
-          respectGitignore &&
-          !bypassGitignore &&
+          ignoreMode !== "off" &&
           activeRules.length > 0 &&
           isGitignored(relPosix, true, activeRules, gitignoreRootPrefix)
         ) {
           if (unignoreGitignoreDir?.(name, relPosix)) {
-            childBypass = true;
+            childMode = "off";
           } else {
             continue;
           }
         }
-        subdirs.push({ abs: path.join(dir, name), rel: relPosix, bypassGitignore: childBypass });
+        subdirs.push({ abs: path.join(dir, name), rel: relPosix, ignoreMode: childMode });
       } else if (entry.isFile) {
         if (
-          respectGitignore &&
-          !bypassGitignore &&
+          ignoreMode !== "off" &&
+          !(fileFilter && options.fileFilterOverridesIgnore) &&
           activeRules.length > 0 &&
           isGitignored(relPosix, false, activeRules, gitignoreRootPrefix)
         ) {
@@ -850,7 +857,7 @@ export async function walkFiles(
     relDir: string,
     depth: number,
     inheritedRules: readonly GitignoreRule[],
-    bypassGitignore: boolean,
+    ignoreMode: IgnoreMode,
     prefetched?: Promise<DirScanResult>,
   ): Promise<boolean> {
     if (depth > maxDepth) return true;
@@ -862,7 +869,7 @@ export async function walkFiles(
         return false;
       }
     }
-    const res = await (prefetched ?? scanDir(dir, relDir, inheritedRules, bypassGitignore));
+    const res = await (prefetched ?? scanDir(dir, relDir, inheritedRules, ignoreMode));
     if (res.status === "dirs_limit") {
       dirsTruncated = true;
       markTruncated();
@@ -906,7 +913,7 @@ export async function walkFiles(
       const slice = res.subdirs.slice(i, i + batchSize);
       i += slice.length;
       const prefetches = slice.map((sub) =>
-        scanDir(sub.abs, sub.rel, res.activeRules, sub.bypassGitignore),
+        scanDir(sub.abs, sub.rel, res.activeRules, sub.ignoreMode),
       );
       let completedInSlice = 0;
       try {
@@ -917,7 +924,7 @@ export async function walkFiles(
             slice[j]!.rel,
             depth + 1,
             res.activeRules,
-            slice[j]!.bypassGitignore,
+            slice[j]!.ignoreMode,
             prefetches[j],
           );
           if (!completed) return false;
@@ -954,9 +961,10 @@ export async function walkFiles(
         };
       }
       gitignoreRootPrefix = ancestorCtx.rootPrefix;
+      initialIgnoreMode = options.requireGitForGitignore && !ancestorCtx.inGitRepo ? "non-git" : "all";
       initialIgnoreRules = ancestorCtx.rules;
     }
-    await visit(resolvedRoot, "", 0, initialIgnoreRules, false);
+    await visit(resolvedRoot, "", 0, initialIgnoreRules, initialIgnoreMode);
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer);
   }

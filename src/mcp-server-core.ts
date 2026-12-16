@@ -340,7 +340,7 @@ function buildApplyEditsToolDefinition(
         },
       };
 
-  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max, CI=1). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
+  const baseDesc = `Atomic edits. One edits entry per file. Copy exact target text. Omit line bounds for a unique target (1-based). bestEffort writes valid files. dryRun validates only. verify runs in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max, CI=1). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list.`;
 
   return {
     name: "apply_edits",
@@ -540,7 +540,7 @@ export function createAgyFastServer(
     applySchemaCompat({
       name: "batch_search",
       description:
-        "Parallel search. type: text|regex|symbol|related|fuzzy|glob(*/{a,b}, no |)|git(read-only). outputMode (not type): content|files_with_matches|count. Per-query dir: path (alias cwd); abs cwd if no roots/list. symbol=def-first; related=imports/tests; enclosing expands fn/class; skips lockfiles, *.min.*, *.map. Defaults: outputMode=content, contextLines=0(<=20), maxResults=40, maxChars=8500 (8800B).",
+        "Parallel text|regex|symbol|related|fuzzy|glob(*/{a,b}, no |)|git(read-only). outputMode (not type): content|files_with_matches|count. Query path (alias cwd). Abs cwd if no roots/list. symbol=def-first, related=imports/tests, enclosing=fn/class. Skips lockfiles, *.min.*, *.map. Defaults: content, contextLines=0(<=20), maxResults=40, maxChars=8500 (8800B).",
       inputSchema: {
         type: "object",
         properties: {

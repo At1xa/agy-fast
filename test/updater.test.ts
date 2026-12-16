@@ -160,6 +160,31 @@ describe("auto-updater", () => {
     await fs.rm(rootTmp, { recursive: true, force: true });
   });
 
+  it("keeps the fetched release's rules through forced CLI updates and profile switches", async () => {
+    const pluginDir = path.join(rootTmp, "cli-rules");
+    const env = { ...process.env, AGY_FAST_CACHE_DIR: path.join(rootTmp, "cli-rules-cache") };
+    const run = (cmd: string, ...args: string[]) => execFileSync(
+      process.execPath, [INSTALL_SCRIPT, cmd, "--target", pluginDir, "--quiet", ...args], { env },
+    );
+    const rules = path.join(pluginDir, "rules", "AGENTS.md");
+    const backup = path.join(pluginDir, "scripts", ".rules-default.md");
+    await copyRuntimeFixture(pluginDir, "0.2.0", "old-install");
+    for (const profile of ["default", "compact"]) {
+      run("update", "--repo", originRepoUrl, "--force", "--rules-profile", profile);
+      assert.equal(await readInstalledVersion(pluginDir), "0.3.0");
+      if (profile === "compact") {
+        assert.equal(await fs.readFile(rules, "utf8"), renderCompactPluginRules());
+        assert.match(await fs.readFile(backup, "utf8"), /marker:release-0\.3\.0/);
+        run("config", "--reset");
+      }
+      assert.match(await fs.readFile(rules, "utf8"), /marker:release-0\.3\.0/);
+      run("config", "--rules-profile", "compact");
+      assert.match(await fs.readFile(backup, "utf8"), /marker:release-0\.3\.0/);
+      run("config", "--rules-profile", "default");
+      assert.match(await fs.readFile(rules, "utf8"), /marker:release-0\.3\.0/);
+    }
+  });
+
   it("parses semver tags accurately and skips prereleases", () => {
     assert.equal(compareSemver("0.10.0", "0.2.0"), 1);
     assert.equal(compareSemver("v0.2.0", "0.2.0"), 0);

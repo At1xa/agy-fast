@@ -1740,19 +1740,26 @@ async function runTextOrRegexWithNode(
     if (walkRemainingMs <= 0) {
       return { files: [], totalMatches: 0, truncated: true, budgetExceeded: true };
     }
+    // For a scoped search rg still evaluates slash-containing globs relative to cwd.
+    const rootRel = toPosixPath(path.relative(baseCwd, searchRoot));
+    const useFastPrefix = Boolean(
+      rootRel === "" || (!rootRel.startsWith("..") && !path.isAbsolute(rootRel)),
+    );
+    const globPrefix = useFastPrefix && rootRel && rawGlob?.includes("/") ? rootRel + "/" : "";
     const walked = await walkFiles(searchRoot, {
       maxFiles: 8000,
       includeHidden,
       ignoreDirs,
-      fileFilter: (relPosix) => globMatchesFile(relPosix, false),
+      fileFilter: (relPosix) => globMatchesFile(globPrefix + relPosix, false),
+      // rg --glob whitelists matching files, but still prunes ignored directories.
+      fileFilterOverridesIgnore: Boolean(positiveGlob),
+      requireGitForGitignore: true,
       timeoutMs: walkRemainingMs,
       maxDirs: budget.walkMaxDirs,
       dirCache: budget.dirCache,
       respectGitignore: true,
       ignoreCache: budget.ignoreCache,
       ignoreBoundaryRoot: baseCwd,
-      unignoreGitignoreDir:
-        rawGlob && !globNegated ? (dirName) => globTargetsDir(rawGlob, dirName) : undefined,
     });
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
@@ -1762,10 +1769,6 @@ async function runTextOrRegexWithNode(
       permissionDeniedCount += walked.permissionDeniedCount;
     }
     // Precompute relative paths once in O(N) instead of O(N log N) inside sort.
-    const rootRel = toPosixPath(path.relative(baseCwd, searchRoot));
-    const useFastPrefix = Boolean(
-      rootRel === "" || (!rootRel.startsWith("..") && !path.isAbsolute(rootRel)),
-    );
     targetFiles = walked.files.map((rel) => {
       const abs = path.join(searchRoot, rel);
       const displayRel = useFastPrefix
@@ -2145,6 +2148,8 @@ async function runGlobQuery(
     ignoreCache: budget.ignoreCache,
     ignoreBoundaryRoot: baseCwd,
     unignoreGitignoreDir,
+    // A literal path is explicit. Wildcard file discovery still honors ignores.
+    fileFilterOverridesIgnore: !matchBasename && !/[*?\[{}]/.test(pattern),
     fileFilter: (relPosix) => {
       if (!matchesType(relPosix)) return false;
       if (matcher.test(relPosix)) return true;
@@ -2247,6 +2252,7 @@ async function runFuzzyQuery(
         maxFiles: 8000,
         includeHidden,
         fileFilter: matchesCandidate,
+        fileFilterOverridesIgnore: Boolean(rawGlob && !globNegated),
         timeoutMs: walkRemainingMs,
         maxDirs: budget.walkMaxDirs,
         dirCache: budget.dirCache,
@@ -2279,9 +2285,13 @@ async function runFuzzyQuery(
       indexGen,
     );
   }
-  const candidates = walked.files
-    .map((file) => relativeFile(baseCwd, path.resolve(searchRoot, file)))
-    .filter((rel) => !isFileTarget || matchesCandidate(rel));
+  // At the workspace root walkFiles already returned filtered, cwd-relative
+  // POSIX paths. Rebuilding each path twice is costly across concurrent queries.
+  const candidates = !isFileTarget && searchRoot === baseCwd
+    ? walked.files
+    : walked.files
+        .map((file) => relativeFile(baseCwd, path.resolve(searchRoot, file)))
+        .filter((rel) => !isFileTarget || matchesCandidate(rel));
   const { matches, totalMatched } = rankFuzzyPaths(pattern, candidates, maxResults);
   const budgetHit = Boolean(walked.timedOut || walked.dirsTruncated);
   if (matches.length === 0) {

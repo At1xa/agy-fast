@@ -1362,7 +1362,7 @@ function parsePnpmWorkspacePackages(raw) {
         const inner = closeIdx === -1 ? inline.slice(1) : inline.slice(1, closeIdx);
         for (const item of inner.split(",")) {
           const val = unquoteYamlScalar(item);
-          if (val && !val.startsWith("!")) found.push(val);
+          if (val) found.push(val);
         }
         break;
       }
@@ -1373,7 +1373,7 @@ function parsePnpmWorkspacePackages(raw) {
     const itemMatch = /^\s*-\s+(.+)$/.exec(line);
     if (itemMatch?.[1]) {
       const val = unquoteYamlScalar(itemMatch[1]);
-      if (val && !val.startsWith("!")) found.push(val);
+      if (val) found.push(val);
       continue;
     }
     if (/^\S/.test(line)) break;
@@ -1382,7 +1382,7 @@ function parsePnpmWorkspacePackages(raw) {
 }
 function sanitizeWorkspacePattern(rawPat) {
   const trimmed = rawPat.trim().replace(/\\/g, "/");
-  if (!trimmed || trimmed.startsWith("!") || trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) {
+  if (!trimmed || /[\0\r\n]/.test(trimmed) || trimmed.startsWith("!") || trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) {
     return null;
   }
   let clean = trimmed;
@@ -2350,7 +2350,7 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles, deadlineMs = Nu
         meta.pkgShownScripts = new Set(scriptNames);
         if (!prefix && pkg.workspaces) {
           const rawWs = Array.isArray(pkg.workspaces) ? pkg.workspaces : pkg.workspaces && typeof pkg.workspaces === "object" && Array.isArray(pkg.workspaces.packages) ? pkg.workspaces.packages : [];
-          const wsList = rawWs.filter((x) => typeof x === "string" && x.trim().length > 0 && !x.trim().startsWith("!")).map((x) => x.trim());
+          const wsList = rawWs.filter((x) => typeof x === "string" && x.trim().length > 0).map((x) => x.trim());
           if (wsList.length > 0) pkgJsonWorkspaces = wsList;
         }
       } catch {
@@ -2529,19 +2529,20 @@ function fitWorkspacesSegment(wsPatterns, details, maxBytes) {
 async function formatWorkspacesAndPathsSummary(workspaceDir, rootMeta, readSubdir, deadlineMs) {
   const resolvedWorkspace = path3.resolve(workspaceDir);
   const rawWsPatterns = rootMeta.pkgWorkspaces ?? [];
-  const safeWsPatterns = [];
-  const seenWs = /* @__PURE__ */ new Set();
+  const includes = /* @__PURE__ */ new Set();
+  const excludes = [];
   for (const rawPat of rawWsPatterns) {
-    const clean = sanitizeWorkspacePattern(rawPat);
-    if (clean && !seenWs.has(clean)) {
-      seenWs.add(clean);
-      safeWsPatterns.push(clean);
-    }
+    const negative = rawPat.startsWith("!");
+    const clean = sanitizeWorkspacePattern(negative ? rawPat.slice(1) : rawPat);
+    if (!clean) continue;
+    if (negative) excludes.push("/" + clean);
+    else includes.add(clean);
   }
+  const exclusions = parseGitignoreRules(excludes.join("\n"), "");
+  const safeWsPatterns = [...includes].filter((p) => p.includes("*") || !isGitignored(p, true, exclusions));
   let wsDetails = [];
   if (safeWsPatterns.length > 0) {
-    let pkgCount = 0;
-    const samplePkgDirs = [];
+    const pkgDirs = /* @__PURE__ */ new Set();
     for (const clean of safeWsPatterns.slice(0, 4)) {
       if (performance.now() >= deadlineMs) break;
       const simpleGlob = /^([^/*]+)\/\*$/.exec(clean);
@@ -2553,25 +2554,21 @@ async function formatWorkspacesAndPathsSummary(workspaceDir, rootMeta, readSubdi
           const subDirs = dirRes.value.filter(
             (e) => e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules"
           ).sort((a, b) => a.name.localeCompare(b.name));
-          pkgCount += subDirs.length;
           for (const d of subDirs) {
-            if (samplePkgDirs.length < 3) {
-              const childAbs = path3.resolve(resolvedWorkspace, simpleGlob[1], d.name);
-              if (isStrictlyInsideDir(childAbs, resolvedWorkspace)) {
-                samplePkgDirs.push(childAbs);
-              }
-            }
+            if (performance.now() >= deadlineMs) break;
+            const rel = `${simpleGlob[1]}/${d.name}`;
+            if (!isGitignored(rel, true, exclusions)) pkgDirs.add(rel);
           }
         }
       } else if (!clean.includes("*")) {
         const directAbs = path3.resolve(resolvedWorkspace, clean);
         if (!isStrictlyInsideDir(directAbs, resolvedWorkspace)) continue;
-        pkgCount += 1;
-        if (samplePkgDirs.length < 3) {
-          samplePkgDirs.push(directAbs);
-        }
+        const stat = await raceWithDeadline(fs2.lstat(directAbs), deadlineMs);
+        if (stat.ok && stat.value.isDirectory()) pkgDirs.add(clean);
       }
     }
+    const pkgCount = pkgDirs.size;
+    const samplePkgDirs = [...pkgDirs].slice(0, 3).map((rel) => path3.resolve(resolvedWorkspace, rel));
     const scopes = /* @__PURE__ */ new Map();
     if (samplePkgDirs.length > 0 && performance.now() < deadlineMs) {
       const realWsRes = await raceWithDeadline(fs2.realpath(resolvedWorkspace), deadlineMs);

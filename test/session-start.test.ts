@@ -2024,6 +2024,37 @@ describe("session-start hook", () => {
     }
   });
 
+  it("applies workspace exclusions before counting directories and sampling package scopes", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-ws-exclude-"));
+    try {
+      for (const dir of ["archived", "core", "old-demo"]) {
+        const dest = path.join(root, "packages", dir);
+        await fs.mkdir(dest, { recursive: true });
+        const scope = dir === "core" ? "@real" : "@archive";
+        await fs.writeFile(path.join(dest, "package.json"), JSON.stringify({ name: scope + "/" + dir }));
+      }
+      const patterns = ["packages/*", "!packages/archived", "!**/old-*"];
+      const yaml = path.join(root, "pnpm-workspace.yaml");
+      const check = async () => {
+        const snapshot = await buildWorkspaceSnapshot(root, { scanTimeoutMs: 2500 });
+        assert.ok(snapshot);
+        assert.match(snapshot, /^Workspaces: .*\(1 pkg, @real\/\*\)$/m);
+        assert.doesNotMatch(snapshot, /@archive|!packages|!\*\*/);
+      };
+      await fs.writeFile(yaml, "packages:\n" + patterns.map((p) => "  - '" + p + "'").join("\n"));
+      await check();
+      await fs.writeFile(yaml, "packages: " + JSON.stringify(patterns));
+      await check();
+      await fs.unlink(yaml);
+      await fs.writeFile(path.join(root, "package.json"), JSON.stringify({
+        workspaces: [...patterns, "packages/core", "packages/missing"],
+      }));
+      await check();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("resists ReDoS .gitignore, blocks workspace path traversal, parses pnpm/JSONC edge cases, and prioritizes Rules over Workspaces", async () => {
     const base = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-snap-hardening-"));
     try {

@@ -3076,18 +3076,29 @@ function sameToolSet(a, b) {
   return sa.length === sb.length && sa.every((v, idx) => v === sb[idx]);
 }
 
+// Config commands can target an arbitrary existing directory. Only rewrite
+// runtime files in a copied install identified by its own plugin manifest.
+async function copiedPluginSkipReason(pluginDir) {
+  const dirStat = await lstatSafe(pluginDir);
+  if (!dirStat) return "missing";
+  if (dirStat.isSymbolicLink()) return "symlink";
+  if (!dirStat.isDirectory()) return "unmanaged";
+  if (await pathExists(path.join(pluginDir, ".git"))) return "git-clone";
+  const manifest = path.join(pluginDir, "plugin.json");
+  if (!(await lstatSafe(manifest))?.isFile() || (await readJsonSafe(manifest))?.name !== PLUGIN_NAME) {
+    return "unmanaged";
+  }
+  return null;
+}
+
 async function applyToolLoadingToCopiedPluginDir(
   pluginDir,
   mode,
   profile = "full",
   nodeCommand = null,
 ) {
-  const dirStat = await lstatSafe(pluginDir);
-  if (!dirStat) return { applied: false, reason: "missing" };
-  if (dirStat.isSymbolicLink()) return { applied: false, reason: "symlink" };
-  if (await pathExists(path.join(pluginDir, ".git"))) {
-    return { applied: false, reason: "git-clone" };
-  }
+  const reason = await copiedPluginSkipReason(pluginDir);
+  if (reason) return { applied: false, reason };
   const mcpPath = path.join(pluginDir, "mcp_config.json");
   const cfg = await readJsonSafe(mcpPath);
   if (!cfg?.mcpServers?.fast || typeof cfg.mcpServers.fast !== "object") {
@@ -3146,12 +3157,8 @@ async function applyNodeCommandToCopiedHooks(pluginDir, nodeCommand) {
   if (typeof nodeCommand !== "string" || !nodeCommand.trim()) {
     return { applied: false, reason: "no-node-command" };
   }
-  const dirStat = await lstatSafe(pluginDir);
-  if (!dirStat) return { applied: false, reason: "missing" };
-  if (dirStat.isSymbolicLink()) return { applied: false, reason: "symlink" };
-  if (await pathExists(path.join(pluginDir, ".git"))) {
-    return { applied: false, reason: "git-clone" };
-  }
+  const reason = await copiedPluginSkipReason(pluginDir);
+  if (reason) return { applied: false, reason };
   const hooksPath = path.join(pluginDir, "hooks.json");
   const cfg = await readJsonSafe(hooksPath);
   const sessionStart = cfg?.["agy-fast-snapshot"]?.SessionStart;
@@ -3182,11 +3189,12 @@ async function applyRulesProfileToCopiedPluginDir(
   rulesProfile = "default",
   { defaultSourcePath = null } = {},
 ) {
-  const dirStat = await lstatSafe(pluginDir);
-  if (!dirStat) return { applied: false, reason: "missing" };
-  if (dirStat.isSymbolicLink()) return { applied: false, reason: "symlink" };
-  if (await pathExists(path.join(pluginDir, ".git"))) {
-    return { applied: false, reason: "git-clone" };
+  const reason = await copiedPluginSkipReason(pluginDir);
+  if (reason) return { applied: false, reason };
+  for (const subdir of ["rules", "scripts"]) {
+    if ((await lstatSafe(path.join(pluginDir, subdir)))?.isSymbolicLink()) {
+      return { applied: false, reason: "symlink" };
+    }
   }
   const effectiveProfile = parseRulesProfileValue(rulesProfile) || "default";
   const rulesPath = path.join(pluginDir, "rules", "AGENTS.md");
@@ -3198,56 +3206,41 @@ async function applyRulesProfileToCopiedPluginDir(
     currentContent = null;
   }
 
-  if (effectiveProfile === "compact") {
-    let defaultBackup = null;
-    if (defaultSourcePath) {
-      try {
-        const srcText = await fs.readFile(defaultSourcePath, "utf8");
-        if (detectInstalledRulesProfile(srcText) === "default") {
-          defaultBackup = srcText;
-        }
-      } catch {
-        // Fall back to existing file
+  // Only a fresh copy supplies a paired external source. Config and post-update
+  // passes use the installed release's rules and backup, even from an older CLI.
+  let defaultContent = null;
+  let fromBackup = false;
+  for (const candidate of [defaultSourcePath, rulesPath, backupPath]) {
+    if (!candidate) continue;
+    try {
+      const text = candidate === rulesPath ? currentContent : await fs.readFile(candidate, "utf8");
+      if (text !== null && detectInstalledRulesProfile(text) === "default") {
+        defaultContent = text;
+        fromBackup = candidate === backupPath;
+        break;
       }
+    } catch {
+      // Try the next candidate.
     }
-    if (defaultBackup === null && currentContent !== null && detectInstalledRulesProfile(currentContent) === "default") {
-      defaultBackup = currentContent;
-    }
-    if (defaultBackup !== null) {
+  }
+
+  if (effectiveProfile === "compact") {
+    if (defaultContent !== null && !fromBackup) {
       await fs.mkdir(path.dirname(backupPath), { recursive: true });
-      await writeFileAtomically(backupPath, defaultBackup);
+      await writeFileAtomically(backupPath, defaultContent);
     }
-    const compactContent = renderCompactPluginRules();
-    if (currentContent !== compactContent) {
+    if (detectInstalledRulesProfile(currentContent) !== "compact") {
       await fs.mkdir(path.dirname(rulesPath), { recursive: true });
-      await writeFileAtomically(rulesPath, compactContent);
+      await writeFileAtomically(rulesPath, renderCompactPluginRules());
     }
     return { applied: true, reason: null, profile: "compact" };
   }
 
-  // Restore default rules
-  let defaultContent = null;
-  for (const candidate of [defaultSourcePath, backupPath]) {
-    if (!candidate) continue;
-    try {
-      const text = await fs.readFile(candidate, "utf8");
-      if (detectInstalledRulesProfile(text) === "default") {
-        defaultContent = text;
-        break;
-      }
-    } catch {
-      // Try next candidate
-    }
-  }
   if (defaultContent !== null) {
     if (currentContent !== defaultContent) {
       await fs.mkdir(path.dirname(rulesPath), { recursive: true });
       await writeFileAtomically(rulesPath, defaultContent);
     }
-    await fs.rm(backupPath, { force: true }).catch(() => {});
-    return { applied: true, reason: null, profile: "default" };
-  }
-  if (currentContent !== null && detectInstalledRulesProfile(currentContent) === "default") {
     await fs.rm(backupPath, { force: true }).catch(() => {});
     return { applied: true, reason: null, profile: "default" };
   }
@@ -3702,6 +3695,25 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   let mode = shouldCopyIsolated ? "copied" : "symlink";
   let migratedToPrimary = { restored: [], keptExisting: [] };
   let seededFromPrimary = { restored: [], keptExisting: [] };
+  const configureIsolatedCopy = async () => {
+    if (opts.effectiveToolLoading || opts.effectiveToolProfile || opts.effectiveNodeCommand) {
+      await applyToolLoadingToCopiedPluginDir(
+        isolated.pluginDir,
+        opts.effectiveToolLoading || "eager",
+        opts.effectiveToolProfile || "full",
+        opts.effectiveNodeCommand || null,
+      );
+    }
+    if (opts.effectiveNodeCommand) {
+      await applyNodeCommandToCopiedHooks(isolated.pluginDir, opts.effectiveNodeCommand);
+    }
+    if (opts.effectiveRulesProfile) {
+      await applyRulesProfileToCopiedPluginDir(isolated.pluginDir, opts.effectiveRulesProfile, {
+        defaultSourcePath: path.join(resolvedSrc, "rules", "AGENTS.md"),
+      });
+    }
+    await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
+  };
   try {
     await removeTargetPath(isolated.pluginDir, isoStat, { quiet: opts.quiet });
   } catch (err) {
@@ -3714,23 +3726,7 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
         }
         throw syncErr;
       }
-      if (opts.effectiveToolLoading || opts.effectiveToolProfile || opts.effectiveNodeCommand) {
-        await applyToolLoadingToCopiedPluginDir(
-          isolated.pluginDir,
-          opts.effectiveToolLoading || "eager",
-          opts.effectiveToolProfile || "full",
-          opts.effectiveNodeCommand || null,
-        );
-      }
-      if (opts.effectiveNodeCommand) {
-        await applyNodeCommandToCopiedHooks(isolated.pluginDir, opts.effectiveNodeCommand);
-      }
-      if (opts.effectiveRulesProfile) {
-        await applyRulesProfileToCopiedPluginDir(isolated.pluginDir, opts.effectiveRulesProfile, {
-          defaultSourcePath: path.join(resolvedSrc, "rules", "AGENTS.md"),
-        });
-      }
-      await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
+      await configureIsolatedCopy();
       if (primaryLocalRules.length > 0) {
         seededFromPrimary = await restoreLocalRuleFiles(isolated.pluginDir, primaryLocalRules);
       }
@@ -3750,23 +3746,7 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   if (mode !== "copied-in-place") {
     if (shouldCopyIsolated) {
       await copyRuntimeFiles(resolvedSrc, isolated.pluginDir);
-      if (opts.effectiveToolLoading || opts.effectiveToolProfile || opts.effectiveNodeCommand) {
-        await applyToolLoadingToCopiedPluginDir(
-          isolated.pluginDir,
-          opts.effectiveToolLoading || "eager",
-          opts.effectiveToolProfile || "full",
-          opts.effectiveNodeCommand || null,
-        );
-      }
-      if (opts.effectiveNodeCommand) {
-        await applyNodeCommandToCopiedHooks(isolated.pluginDir, opts.effectiveNodeCommand);
-      }
-      if (opts.effectiveRulesProfile) {
-        await applyRulesProfileToCopiedPluginDir(isolated.pluginDir, opts.effectiveRulesProfile, {
-          defaultSourcePath: path.join(resolvedSrc, "rules", "AGENTS.md"),
-        });
-      }
-      await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
+      await configureIsolatedCopy();
       if (primaryLocalRules.length > 0) {
         seededFromPrimary = await restoreLocalRuleFiles(isolated.pluginDir, primaryLocalRules);
       }
@@ -3779,18 +3759,7 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
         const code = err?.code;
         if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV") {
           await copyRuntimeFiles(resolvedSrc, isolated.pluginDir);
-          if (opts.effectiveToolLoading || opts.effectiveToolProfile || opts.effectiveNodeCommand) {
-            await applyToolLoadingToCopiedPluginDir(
-              isolated.pluginDir,
-              opts.effectiveToolLoading || "eager",
-              opts.effectiveToolProfile || "full",
-              opts.effectiveNodeCommand || null,
-            );
-          }
-          if (opts.effectiveNodeCommand) {
-            await applyNodeCommandToCopiedHooks(isolated.pluginDir, opts.effectiveNodeCommand);
-          }
-          await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
+          await configureIsolatedCopy();
           if (!opts.useLink) {
             const { preserved: fallbackPrimaryRules } =
               await snapshotLocalRuleFiles(primaryRealPath);
@@ -5739,6 +5708,8 @@ async function runConfig(opts) {
       appliedToolLoadingNote = opts.reset
         ? `Reset ${prefDesc} in config.json (plugin not yet installed at ${resolvedDst}; will apply on next install/update).`
         : `Saved ${prefDesc} in config.json (plugin not yet installed at ${resolvedDst}; will apply on next install/update).`;
+    } else if (applyRes.reason === "unmanaged") {
+      appliedToolLoadingNote = `Skipped rewriting ${resolvedDst}/mcp_config.json because the target has no valid ${PLUGIN_NAME} plugin.json.`;
     } else if (applyRes.reason === "invalid-mcp-config") {
       appliedToolLoadingNote = opts.reset
         ? `Reset ${prefDesc} in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is missing or invalid).`
@@ -5749,18 +5720,13 @@ async function runConfig(opts) {
   let appliedRulesProfileNote = "";
   if (opts.rulesProfile || opts.reset) {
     const targetRulesProfile = opts.rulesProfile || effective.rulesProfile;
-    const repoDefaultRules = path.join(REPO_ROOT, "rules", "AGENTS.md");
-    const rulesRes = await applyRulesProfileToCopiedPluginDir(resolvedDst, targetRulesProfile, {
-      defaultSourcePath: repoDefaultRules,
-    });
+    const rulesRes = await applyRulesProfileToCopiedPluginDir(resolvedDst, targetRulesProfile);
     if (rulesRes.applied) {
       const isGlobalTarget = !opts.isProject && !opts.isCustomTarget;
       if (isGlobalTarget && !opts.skipAcp) {
         const isolatedTargets = await discoverIsolatedPluginDirs(resolvedDst);
         for (const iso of isolatedTargets) {
-          await applyRulesProfileToCopiedPluginDir(iso.pluginDir, targetRulesProfile, {
-            defaultSourcePath: repoDefaultRules,
-          });
+          await applyRulesProfileToCopiedPluginDir(iso.pluginDir, targetRulesProfile);
         }
       }
       appliedRulesProfileNote = `Applied rulesProfile='${targetRulesProfile}' to ${path.join(resolvedDst, "rules", "AGENTS.md")} (start a new session to take effect).`;
@@ -5768,6 +5734,8 @@ async function runConfig(opts) {
       appliedRulesProfileNote = `${opts.reset ? "Reset" : "Saved"} rulesProfile='${targetRulesProfile}' in config.json (skipped rewriting ${resolvedDst}/rules/AGENTS.md because it is a ${rulesRes.reason}; reinstall as a copied install to switch bundled rules).`;
     } else if (rulesRes.reason === "missing") {
       appliedRulesProfileNote = `${opts.reset ? "Reset" : "Saved"} rulesProfile='${targetRulesProfile}' in config.json (plugin not yet installed at ${resolvedDst}; will apply on next install/update).`;
+    } else if (rulesRes.reason === "unmanaged") {
+      appliedRulesProfileNote = `${opts.reset ? "Reset" : "Saved"} rulesProfile='${targetRulesProfile}' in config.json (skipped rewriting rules because ${resolvedDst} has no valid ${PLUGIN_NAME} plugin.json).`;
     } else if (rulesRes.reason === "missing-default-source") {
       appliedRulesProfileNote = `${opts.reset ? "Reset" : "Saved"} rulesProfile='${targetRulesProfile}' in config.json (could not find default rules backup; run 'install' or 'update --force' to restore default rules/AGENTS.md).`;
     }
@@ -6074,9 +6042,7 @@ async function runUpdate(opts) {
         resolvedUpdateNodeCommand,
       );
       await applyNodeCommandToCopiedHooks(resolvedDst, resolvedUpdateNodeCommand);
-      await applyRulesProfileToCopiedPluginDir(resolvedDst, effectiveRules, {
-        defaultSourcePath: path.join(REPO_ROOT, "rules", "AGENTS.md"),
-      });
+      await applyRulesProfileToCopiedPluginDir(resolvedDst, effectiveRules);
     }
   }
 

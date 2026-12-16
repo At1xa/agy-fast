@@ -61,7 +61,7 @@ function fileIndexKey(
   return `${normalizeCachePath(rootDir)}\0${includeHidden ? "1" : "0"}\0${respectGitignore ? "1" : "0"}`;
 }
 
-function statMatchesOutline(stat: Stats, entry: CachedOutlineEntry): boolean {
+function statMatchesOutline(stat: Stats, entry: CachedOutlineEntry | Stats): boolean {
   if (
     stat.mtimeMs !== entry.mtimeMs ||
     stat.ctimeMs !== entry.ctimeMs ||
@@ -72,6 +72,17 @@ function statMatchesOutline(stat: Stats, entry: CachedOutlineEntry): boolean {
   if (entry.ino !== 0 && stat.ino !== entry.ino) return false;
   if (entry.dev !== 0 && stat.dev !== entry.dev) return false;
   return true;
+}
+
+/** A read spanning an edit may use the bytes it got, but cannot reuse or populate the outline LRU. */
+export async function isStableOutlineRead(
+  absPath: string,
+  before: Stats,
+  bytesRead: number,
+): Promise<boolean> {
+  if (bytesRead !== before.size) return false;
+  const after = await fs.stat(absPath).catch(() => null);
+  return Boolean(after?.isFile() && statMatchesOutline(after, before));
 }
 
 /**

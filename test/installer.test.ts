@@ -3944,6 +3944,75 @@ describe("installer", () => {
     }
   });
 
+  it("keeps compact rules and their backup when isolated installs fall back to copying", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-rules-fallback-"));
+    try {
+      const isolated = path.join(tmp, "isolated");
+      await fs.mkdir(path.join(isolated, "config"), { recursive: true });
+      const env = makeIsolatedEnv(tmp, { GEMINI_HOME: isolated });
+      const noLinks = path.join(tmp, "no-links.mjs");
+      await fs.writeFile(noLinks, `
+        import { promises as fs } from "node:fs";
+        fs.symlink = async () => { throw Object.assign(new Error("no links"), { code: "ENOTSUP" }); };
+      `);
+      execFileSync(process.execPath, [
+        "--import", pathToFileURL(noLinks).href, INSTALL_SCRIPT,
+        "install", "--no-enable", "--rules-profile", "compact", "--quiet",
+      ], { env });
+      const copy = path.join(isolated, "config", "plugins", "agy-fast");
+      assert.ok((await fs.lstat(copy)).isDirectory());
+      const rules = path.join(copy, "rules", "AGENTS.md");
+      const source = await fs.readFile(path.resolve("rules", "AGENTS.md"), "utf8");
+      assert.equal(await fs.readFile(rules, "utf8"), renderCompactPluginRules());
+      assert.equal(await fs.readFile(path.join(copy, "scripts", ".rules-default.md"), "utf8"), source);
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "config", "--reset", "--quiet"], { env });
+      assert.equal(await fs.readFile(rules, "utf8"), source);
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves unrelated targets and linked rules directories untouched on config changes", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-unmanaged-"));
+    try {
+      const env = makeIsolatedEnv(tmp, { AGY_FAST_CACHE_DIR: path.join(tmp, "cache") });
+      const target = path.join(tmp, "other");
+      const config = (...flags: string[]) => JSON.parse(execFileSync(
+        process.execPath, [INSTALL_SCRIPT, "config", "--target", target, "--json", ...flags],
+        { env, encoding: "utf8" },
+      ));
+      const rules = path.join(target, "rules", "AGENTS.md");
+      const backup = path.join(target, "scripts", ".rules-default.md");
+      const mcp = path.join(target, "mcp_config.json");
+      const originalMcp = JSON.stringify({ mcpServers: { fast: { command: "custom" } } });
+      await fs.mkdir(path.dirname(rules), { recursive: true });
+      await fs.mkdir(path.dirname(backup), { recursive: true });
+      await fs.writeFile(rules, "my rules");
+      await fs.writeFile(backup, "my backup");
+      await fs.writeFile(mcp, originalMcp);
+      await fs.writeFile(path.join(target, "package.json"), '{"name":"agy-fast"}');
+      for (const manifest of [null, '{"name":"different"}', "{bad json"]) {
+        if (manifest) await fs.writeFile(path.join(target, "plugin.json"), manifest);
+        for (const flags of [["--reset"], ["--rules-profile", "compact"]]) {
+          const result = config(...flags);
+          assert.equal(await fs.readFile(rules, "utf8"), "my rules");
+          assert.equal(await fs.readFile(backup, "utf8"), "my backup");
+          assert.equal(await fs.readFile(mcp, "utf8"), originalMcp);
+          assert.match(result.appliedRulesProfileNote, /skipped rewriting/);
+        }
+      }
+      await fs.writeFile(path.join(target, "plugin.json"), '{"name":"agy-fast"}');
+      const outside = path.join(tmp, "outside");
+      await fs.rename(path.dirname(rules), outside);
+      await fs.symlink(outside, path.dirname(rules), process.platform === "win32" ? "junction" : "dir");
+      assert.match(config("--rules-profile", "compact").appliedRulesProfileNote, /skipped rewriting/);
+      assert.equal(await fs.readFile(rules, "utf8"), "my rules");
+      assert.equal(await fs.readFile(backup, "utf8"), "my backup");
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("supports --rules-profile default|compact across install, config, reset, doctor, env overrides, and mcp-config --rules (#194)", async () => {
     const installerMod = (await import(pathToFileURL(INSTALL_SCRIPT).href)) as {
       renderCompactPluginRules: () => string;

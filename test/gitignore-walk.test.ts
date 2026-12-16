@@ -217,6 +217,87 @@ describe("gitignore-aware walkFiles + glob/fuzzy/Node parity", () => {
     }
   });
 
+  it("lets positive content globs override file ignores without opening ignored subtrees", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-file-glob-"));
+    try {
+      for (const dir of [".git", "src", "cache", "node_modules"]) {
+        await fs.mkdir(path.join(root, dir));
+      }
+      await fs.writeFile(path.join(root, ".gitignore"), "*.generated.ts\ncache/\n");
+      await fs.writeFile(path.join(root, ".ignore"), "*.local.ts\n");
+      await fs.writeFile(path.join(root, ".rgignore"), "*.debug.ts\n");
+      for (const file of ["src/types.generated.ts", "src/a.local.ts", "src/b.debug.ts", "cache/b.ts", "node_modules/c.ts"]) {
+        await fs.writeFile(path.join(root, file), "GLOB_MATCH\n");
+      }
+      const exact = "src/types.generated.ts";
+      const queries = [exact, "*.ts", "!*.js", undefined].map((glob) => ({
+        type: "text" as const, pattern: "GLOB_MATCH", glob, outputMode: "files_with_matches" as const,
+      }));
+      for (const forceNodeFallback of [true, false]) {
+        const res = await runBatchSearch({
+          cwd: root,
+          queries: [...queries, { type: "regex", pattern: "GLOB_MATCH", path: "src", glob: exact }],
+        }, { forceNodeFallback });
+        const sections = res.text.split("\n\n");
+        assert.match(sections[0]!, /src\/types\.generated\.ts/);
+        assert.doesNotMatch(sections[0]!, /a\.local|b\.debug/);
+        for (const suffix of ["generated", "local", "debug"]) assert.ok(sections[1]!.includes(suffix + ".ts"));
+        assert.doesNotMatch(res.text, /cache\/b|node_modules\/c/);
+        assert.match(sections[2]!, /no matches/);
+        assert.match(sections[3]!, /no matches/);
+        assert.match(sections[4]!, /src\/types\.generated\.ts/);
+      }
+      const paths = await runBatchSearch({
+        cwd: root, queries: [{ type: "glob", pattern: exact }, { type: "glob", pattern: "**/*.ts" }],
+      });
+      assert.ok(paths.text.split("\n\n")[0]!.endsWith("\n" + exact));
+      assert.match(paths.text.split("\n\n")[1]!, /no files matched/);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("returns the same filtered fuzzy paths from the root, a subdirectory and a file", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fuzzy-cwd-"));
+    try {
+      const dir = "src 中文";
+      const file = dir + "/sample.ts";
+      await fs.mkdir(path.join(root, dir));
+      await fs.writeFile(path.join(root, ".ignore"), "sample.old.ts\n");
+      for (const name of ["sample.ts", "sample.old.ts", "sample.js"]) {
+        await fs.writeFile(path.join(root, dir, name), "");
+      }
+      const result = await runBatchSearch({
+        cwd: root,
+        queries: [undefined, dir, file].map((target) => ({
+          type: "fuzzy" as const, pattern: "sample", path: target, fileType: "ts",
+        })),
+      });
+      const bodies = result.text.split("\n\n").map((section) => section.split("\n").slice(1));
+      assert.deepEqual(bodies, [[file], [file], [file]]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("matches rg outside repositories where only .ignore and .rgignore apply to content", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-nongit-content-"));
+    try {
+      await fs.writeFile(path.join(root, ".gitignore"), "included.ts\n");
+      await fs.writeFile(path.join(root, ".ignore"), "excluded.ts\n");
+      for (const name of ["included.ts", "excluded.ts"]) await fs.writeFile(path.join(root, name), "NON_GIT\n");
+      for (const forceNodeFallback of [true, false]) {
+        const res = await runBatchSearch(
+          { cwd: root, queries: [{ type: "text", pattern: "NON_GIT" }] }, { forceNodeFallback },
+        );
+        assert.match(res.text, /included\.ts/);
+        assert.doesNotMatch(res.text, /excluded\.ts/);
+      }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("isolates workspace-cache keys by respectGitignore and invalidates on .gitignore writes", async () => {
     clearWorkspaceCaches();
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-cachekey-"));

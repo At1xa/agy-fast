@@ -885,9 +885,10 @@ export async function runChecks(
       const initialRawBytes = initialRawEntries.reduce((sum, e) => sum + e.byteSize, 0);
       const needsFailFastCollapse =
         initialRawChars > availChars || initialRawBytes > availBytes;
-      const hasFullFailure = initialRawEntries.some(
+      const failures = initialRawEntries.map(
         (entry) => !entry.notRun && !entry.isFailFastStop && !entry.passed,
       );
+      const hasFullFailure = failures.some(Boolean);
 
       // Collapse verbose [SKIPPED]/[CANCELLED] echoes — and in mixed PASS+FAIL
       // overflow, collapse passing stdout first — BEFORE water-fill budgeting so
@@ -945,40 +946,57 @@ export async function runChecks(
       const reserveTipChars = canReserveFullTip ? fullModeTip.length : 0;
       const reserveTipBytes = canReserveFullTip ? fullModeTipBytes : 0;
 
-      const fullCharBudgets = computeWaterFillBudgets(
+      // Even collapsed summaries can crowd out a failure in a 12-command batch.
+      // Reserve up to 60% for diagnostics, returning any unused space to other entries.
+      const allocateFullBudget = (sizes: number[], budget: number): number[] => {
+        if (!hasFullFailure || !needsFailFastCollapse) return computeWaterFillBudgets(sizes, budget);
+        const demand = sizes.reduce((sum, size, i) => sum + (failures[i] ? size : 0), 0);
+        const reserve = Math.min(demand, Math.floor(budget * 0.6));
+        const otherCaps = computeWaterFillBudgets(
+          sizes.map((size, i) => failures[i] ? 0 : size),
+          budget - reserve,
+        );
+        return computeWaterFillBudgets(
+          sizes.map((size, i) => failures[i] ? size : otherCaps[i]!),
+          budget,
+        );
+      };
+      const fullCharBudgets = allocateFullBudget(
         rawEntries.map((e) => e.charSize),
         Math.max(0, availChars - reserveTipChars),
       );
-      const fullByteBudgets = computeWaterFillBudgets(
+      const fullByteBudgets = allocateFullBudget(
         rawEntries.map((e) => e.byteSize),
         Math.max(0, availBytes - reserveTipBytes),
       );
 
       blocks = rawEntries.map((entry, idx) => {
-        if (entry.notRun) return entry.block;
         const charShare = fullCharBudgets[idx] ?? 0;
         const byteShare = fullByteBudgets[idx] ?? 0;
+        const fit = (text: string) => sliceUtf8Bytes(sliceSafeChars(text, charShare), byteShare);
+        if (entry.notRun) return hasFullFailure ? fit(entry.block) : entry.block;
         if (entry.charSize <= charShare && entry.byteSize <= byteShare) {
           return entry.fullBlock;
         }
         truncated = true;
         fullModeTruncated = true;
-        if (entry.isFailFastStop) {
-          const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
-          if (
-            compactLine.length <= charShare &&
-            Buffer.byteLength(compactLine, "utf8") <= byteShare
-          ) {
-            return compactLine;
-          }
-          return sliceUtf8Bytes(sliceSafeChars(compactLine, charShare), byteShare);
+        if (entry.isFailFastStop || (hasFullFailure && entry.passed)) {
+          return fit(entry.headerLine);
         }
-        const prefix = formatCmdHeaderPrefix(
+        let prefix = formatCmdHeaderPrefix(
           entry.headerLine,
           entry.echoCmd,
           charShare,
           byteShare,
         );
+        // Long command names and echoes must fit their own share, with space for the error.
+        if (failures[idx]) {
+          const headerChars = charShare - Math.min(entry.rawBody.length, Math.floor(charShare / 2), 120);
+          const headerBytes = byteShare - Math.min(Buffer.byteLength(entry.rawBody), Math.floor(byteShare / 2), 120);
+          if (prefix.length > headerChars || Buffer.byteLength(prefix) > headerBytes) {
+            prefix = sliceUtf8Bytes(sliceSafeChars(entry.headerLine, headerChars - 1), headerBytes - 1) + "\n";
+          }
+        }
         const allowedChars = Math.max(0, charShare - prefix.length);
         const allowedBytes = Math.max(
           0,

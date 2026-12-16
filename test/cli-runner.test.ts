@@ -1789,6 +1789,23 @@ describe("agy-fast --cli direct runner", () => {
     assert.match(bigErrText, /exceeds 2097152 bytes/);
   });
 
+  it("keeps slice --symbol exit status independent of truncation and hit order", async () => {
+    const missing = Array.from({ length: 16 }, (_, i) => "Absent" + i);
+    for (const [names, expected] of [
+      [[...missing, "add"], 0],
+      [["add", ...missing], 0],
+      [missing, 1],
+    ] as const) {
+      const result = await runCliSubprocess(
+        ["slice", "--max-chars", "1000", "--symbol", "src/math.ts::" + names.join(",")],
+        { cwd: tmpDir },
+      );
+      assert.match(result.stdout, /truncated/);
+      if (names[0] === "Absent0") assert.doesNotMatch(result.stdout, /\[function\] add/);
+      assert.equal(result.code, expected, result.stdout);
+    }
+  });
+
   it("exits non-zero when --cli slice --symbol fails with missing file or all-NOT-FOUND symbols (#181)", async () => {
     assert.equal(
       shouldCliExitNonZero("read_slices", {

@@ -560,11 +560,11 @@ async function loadAncestorIgnoreContext(searchRoot, ignoreCacheOrOpts, boundary
       rules.push(...await loadSingleIgnoreFile(excludePath, "", 0, ioOpts));
     }
     if (gitRoot === resolved) {
-      return { rootPrefix: "", rules };
+      return { rootPrefix: "", rules, inGitRepo: true };
     }
     const relToRoot = path.relative(gitRoot, resolved).split(path.sep).join("/");
     if (!relToRoot || relToRoot === "." || relToRoot.startsWith("..") || path.isAbsolute(relToRoot)) {
-      return { rootPrefix: "", rules };
+      return { rootPrefix: "", rules, inGitRepo: true };
     }
     const segments = relToRoot.split("/");
     let curDir = gitRoot;
@@ -584,7 +584,7 @@ async function loadAncestorIgnoreContext(searchRoot, ignoreCacheOrOpts, boundary
       curDir = path.join(curDir, segments[i]);
       curRel = curRel ? `${curRel}/${segments[i]}` : segments[i];
     }
-    return { rootPrefix: relToRoot, rules };
+    return { rootPrefix: relToRoot, rules, inGitRepo: true };
   }
   if (boundaryRoot) {
     const resolvedBoundary = path.resolve(boundaryRoot);
@@ -609,10 +609,10 @@ async function loadAncestorIgnoreContext(searchRoot, ignoreCacheOrOpts, boundary
         curDir = path.join(curDir, segments[i]);
         curRel = curRel ? `${curRel}/${segments[i]}` : segments[i];
       }
-      return { rootPrefix: relToBoundary, rules };
+      return { rootPrefix: relToBoundary, rules, inGitRepo: false };
     }
   }
-  return { rootPrefix: "", rules: [] };
+  return { rootPrefix: "", rules: [], inGitRepo: false };
 }
 async function loadSingleIgnoreFile(filePath, baseDir, priorityOrCache, ioOptsArg) {
   let priority = 0;
@@ -1217,8 +1217,9 @@ async function walkFiles(rootDir, options = {}) {
     runBoundedIo: runBoundedIgnoreIo
   };
   let gitignoreRootPrefix = "";
+  let initialIgnoreMode = "off";
   let initialIgnoreRules = [];
-  const scanDir = async (dir, relDir, inheritedRules, bypassGitignore) => {
+  const scanDir = async (dir, relDir, inheritedRules, ignoreMode) => {
     const readRes = await readDirBounded(dir);
     if (readRes.status !== "scanned") {
       return { status: readRes.status, localFiles: [], subdirs: [], activeRules: inheritedRules };
@@ -1228,13 +1229,15 @@ async function walkFiles(rootDir, options = {}) {
     }
     const entries = readRes.entries;
     let activeRules = inheritedRules;
-    if (respectGitignore && !bypassGitignore) {
+    if (ignoreMode !== "off") {
       const presentIgnoreFiles = /* @__PURE__ */ new Set();
       for (const entry of entries) {
+        if (entry.name === ".git") ignoreMode = "all";
         if ((entry.isFile || entry.isSymbolicLink) && (entry.name === ".gitignore" || entry.name === ".ignore" || entry.name === ".rgignore")) {
           presentIgnoreFiles.add(entry.name);
         }
       }
+      if (ignoreMode === "non-git") presentIgnoreFiles.delete(".gitignore");
       if (presentIgnoreFiles.size > 0) {
         const dirBase = gitignoreRootPrefix ? relDir ? `${gitignoreRootPrefix}/${relDir}` : gitignoreRootPrefix : relDir;
         const localRules = await loadDirIgnoreRules(dir, dirBase, presentIgnoreFiles, ignoreIoOpts);
@@ -1258,17 +1261,17 @@ async function walkFiles(rootDir, options = {}) {
       const relPosix = relDir ? `${relDir}/${name}` : name;
       if (entry.isDirectory) {
         if (ignoreDirs.has(name)) continue;
-        let childBypass = bypassGitignore;
-        if (respectGitignore && !bypassGitignore && activeRules.length > 0 && isGitignored(relPosix, true, activeRules, gitignoreRootPrefix)) {
+        let childMode = ignoreMode;
+        if (ignoreMode !== "off" && activeRules.length > 0 && isGitignored(relPosix, true, activeRules, gitignoreRootPrefix)) {
           if (unignoreGitignoreDir?.(name, relPosix)) {
-            childBypass = true;
+            childMode = "off";
           } else {
             continue;
           }
         }
-        subdirs.push({ abs: path2.join(dir, name), rel: relPosix, bypassGitignore: childBypass });
+        subdirs.push({ abs: path2.join(dir, name), rel: relPosix, ignoreMode: childMode });
       } else if (entry.isFile) {
-        if (respectGitignore && !bypassGitignore && activeRules.length > 0 && isGitignored(relPosix, false, activeRules, gitignoreRootPrefix)) {
+        if (ignoreMode !== "off" && !(fileFilter && options.fileFilterOverridesIgnore) && activeRules.length > 0 && isGitignored(relPosix, false, activeRules, gitignoreRootPrefix)) {
           continue;
         }
         if (fileFilter && !fileFilter(relPosix)) continue;
@@ -1277,7 +1280,7 @@ async function walkFiles(rootDir, options = {}) {
     }
     return { status: "scanned", localFiles, subdirs, activeRules };
   };
-  async function visit(dir, relDir, depth, inheritedRules, bypassGitignore, prefetched) {
+  async function visit(dir, relDir, depth, inheritedRules, ignoreMode, prefetched) {
     if (depth > maxDepth) return true;
     if (!prefetched) {
       if (!canStartRead()) return false;
@@ -1287,7 +1290,7 @@ async function walkFiles(rootDir, options = {}) {
         return false;
       }
     }
-    const res = await (prefetched ?? scanDir(dir, relDir, inheritedRules, bypassGitignore));
+    const res = await (prefetched ?? scanDir(dir, relDir, inheritedRules, ignoreMode));
     if (res.status === "dirs_limit") {
       dirsTruncated = true;
       markTruncated();
@@ -1328,7 +1331,7 @@ async function walkFiles(rootDir, options = {}) {
       const slice = res.subdirs.slice(i, i + batchSize);
       i += slice.length;
       const prefetches = slice.map(
-        (sub) => scanDir(sub.abs, sub.rel, res.activeRules, sub.bypassGitignore)
+        (sub) => scanDir(sub.abs, sub.rel, res.activeRules, sub.ignoreMode)
       );
       let completedInSlice = 0;
       try {
@@ -1339,7 +1342,7 @@ async function walkFiles(rootDir, options = {}) {
             slice[j].rel,
             depth + 1,
             res.activeRules,
-            slice[j].bypassGitignore,
+            slice[j].ignoreMode,
             prefetches[j]
           );
           if (!completed) return false;
@@ -1373,9 +1376,10 @@ async function walkFiles(rootDir, options = {}) {
         };
       }
       gitignoreRootPrefix = ancestorCtx.rootPrefix;
+      initialIgnoreMode = options.requireGitForGitignore && !ancestorCtx.inGitRepo ? "non-git" : "all";
       initialIgnoreRules = ancestorCtx.rules;
     }
-    await visit(resolvedRoot, "", 0, initialIgnoreRules, false);
+    await visit(resolvedRoot, "", 0, initialIgnoreRules, initialIgnoreMode);
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer);
   }
@@ -6190,6 +6194,11 @@ function statMatchesOutline(stat, entry) {
   if (entry.dev !== 0 && stat.dev !== entry.dev) return false;
   return true;
 }
+async function isStableOutlineRead(absPath, before, bytesRead) {
+  if (bytesRead !== before.size) return false;
+  const after = await fs5.stat(absPath).catch(() => null);
+  return Boolean(after?.isFile() && statMatchesOutline(after, before));
+}
 function getCachedOutline(absPath, stat) {
   const key = normalizeCachePath(absPath);
   const entry = outlineCache.get(key);
@@ -9877,16 +9886,15 @@ async function buildEnclosingSection(params) {
       const st = await fs9.stat(abs);
       if (!st.isFile() || st.size > MAX_FILE_BYTES) return;
       const buf = await fs9.readFile(abs);
-      if (isLikelyBinary(buf)) return;
-      const raw = buf.toString("utf8");
-      const content = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+      const { content, encoding } = decodeTextBuffer(buf, { filePath: abs, allowLegacyEncoding: true });
       const lines = content.replace(/\r\n/g, "\n").split("\n");
-      const cached = useOutlineCache ? getCachedOutline(abs, st) : null;
+      const cacheable = useOutlineCache && await isStableOutlineRead(abs, st, buf.length);
+      const cached = cacheable ? getCachedOutline(abs, st) : null;
       const symbols = cached ? cached.symbols : extractSymbols2(abs, content);
-      if (useOutlineCache && !cached && buf.length === st.size && !raw.includes("\uFFFD")) {
+      if (cacheable && !cached && !content.includes("\uFFFD")) {
         setCachedOutline(abs, st, {
           lineCount: lines.length,
-          encoding: "utf-8",
+          encoding,
           symbols
         });
       }
@@ -18582,18 +18590,25 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     if (walkRemainingMs <= 0) {
       return { files: [], totalMatches: 0, truncated: true, budgetExceeded: true };
     }
+    const rootRel = toPosixPath(path12.relative(baseCwd, searchRoot));
+    const useFastPrefix = Boolean(
+      rootRel === "" || !rootRel.startsWith("..") && !path12.isAbsolute(rootRel)
+    );
+    const globPrefix = useFastPrefix && rootRel && rawGlob?.includes("/") ? rootRel + "/" : "";
     const walked = await walkFiles(searchRoot, {
       maxFiles: 8e3,
       includeHidden,
       ignoreDirs,
-      fileFilter: (relPosix) => globMatchesFile(relPosix, false),
+      fileFilter: (relPosix) => globMatchesFile(globPrefix + relPosix, false),
+      // rg --glob whitelists matching files, but still prunes ignored directories.
+      fileFilterOverridesIgnore: Boolean(positiveGlob),
+      requireGitForGitignore: true,
       timeoutMs: walkRemainingMs,
       maxDirs: budget.walkMaxDirs,
       dirCache: budget.dirCache,
       respectGitignore: true,
       ignoreCache: budget.ignoreCache,
-      ignoreBoundaryRoot: baseCwd,
-      unignoreGitignoreDir: rawGlob && !globNegated ? (dirName) => globTargetsDir(rawGlob, dirName) : void 0
+      ignoreBoundaryRoot: baseCwd
     });
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
@@ -18602,10 +18617,6 @@ async function runTextOrRegexWithNode(query, searchRoot, baseCwd, budget) {
     if (walked.permissionDeniedCount) {
       permissionDeniedCount += walked.permissionDeniedCount;
     }
-    const rootRel = toPosixPath(path12.relative(baseCwd, searchRoot));
-    const useFastPrefix = Boolean(
-      rootRel === "" || !rootRel.startsWith("..") && !path12.isAbsolute(rootRel)
-    );
     targetFiles = walked.files.map((rel) => {
       const abs = path12.join(searchRoot, rel);
       const displayRel = useFastPrefix ? rootRel ? `${rootRel}/${rel}` : rel : relativeFile(baseCwd, abs);
@@ -18903,6 +18914,8 @@ ${rel}` : fallback2.emptyMessage;
     ignoreCache: budget.ignoreCache,
     ignoreBoundaryRoot: baseCwd,
     unignoreGitignoreDir,
+    // A literal path is explicit. Wildcard file discovery still honors ignores.
+    fileFilterOverridesIgnore: !matchBasename && !/[*?\[{}]/.test(pattern),
     fileFilter: (relPosix) => {
       if (!matchesType(relPosix)) return false;
       if (matcher.test(relPosix)) return true;
@@ -18986,6 +18999,7 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
     maxFiles: 8e3,
     includeHidden,
     fileFilter: matchesCandidate,
+    fileFilterOverridesIgnore: Boolean(rawGlob && !globNegated),
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs,
     dirCache: budget.dirCache,
@@ -19011,7 +19025,7 @@ async function runFuzzyQuery(query, searchRoot, baseCwd, isFileTarget, budget) {
       indexGen
     );
   }
-  const candidates = walked.files.map((file) => relativeFile(baseCwd, path12.resolve(searchRoot, file))).filter((rel) => !isFileTarget || matchesCandidate(rel));
+  const candidates = !isFileTarget && searchRoot === baseCwd ? walked.files : walked.files.map((file) => relativeFile(baseCwd, path12.resolve(searchRoot, file))).filter((rel) => !isFileTarget || matchesCandidate(rel));
   const { matches, totalMatched } = rankFuzzyPaths(pattern, candidates, maxResults);
   const budgetHit = Boolean(walked.timedOut || walked.dirsTruncated);
   if (matches.length === 0) {
@@ -20961,7 +20975,7 @@ async function runReadSlices(input, outlineMode = "outline") {
             }
           }
           const { lines, encoding, stat, rawBytes: rawBytes2 } = await loadLines(absPath);
-          const statConsistent = Boolean(stat && rawBytes2 === stat.size);
+          const statConsistent = stat && await isStableOutlineRead(absPath, stat, rawBytes2);
           const cachedSymbols = !checkedOutlineCache && statConsistent && stat ? getCachedOutline(absPath, stat)?.symbols : void 0;
           const symbols = cachedSymbols ?? extractSymbolsFromLines(absPath, lines);
           if (!cachedSymbols && statConsistent && stat) {
@@ -20980,7 +20994,7 @@ async function runReadSlices(input, outlineMode = "outline") {
           const heading = outlineMode === "skeleton" ? "Skeleton" : "Outline";
           const hint = await maybeDidYouMean(err, absPath);
           return {
-            kind: "static",
+            kind: "error",
             fullText: `## ${heading}: ${relPath}
 ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
           };
@@ -20994,7 +21008,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
       slices.map(async (req) => {
         if (!req || typeof req.path !== "string" || !req.path.trim()) {
           return {
-            kind: "static",
+            kind: "error",
             fullText: "## Slice: (invalid)\nERROR: 'path' must be a non-empty string"
           };
         }
@@ -21002,7 +21016,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
         const relPath = toPosixPath(path13.relative(baseCwd, absPath)) || path13.basename(absPath);
         if (!Array.isArray(req.ranges) || req.ranges.length === 0) {
           return {
-            kind: "static",
+            kind: "error",
             fullText: `## Slice: ${relPath}
 ERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`
           };
@@ -21011,6 +21025,7 @@ ERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`
           const { lines, encoding } = await loadLines(absPath);
           const totalLines = lines.length;
           const blocks = [];
+          let hasValidRange = false;
           for (const range of req.ranges) {
             if (!Array.isArray(range) || range.length < 2) {
               blocks.push("ERROR: each range must be [startLine, endLine]");
@@ -21025,6 +21040,7 @@ ERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`
             const start = Math.max(1, rawStart);
             const end = Math.min(totalLines, rawEnd);
             if (start > totalLines) {
+              hasValidRange = true;
               blocks.push(
                 `--- L${rawStart}-L${rawEnd} (out of bounds; file has ${totalLines} lines) ---`
               );
@@ -21036,6 +21052,7 @@ ERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`
               );
               continue;
             }
+            hasValidRange = true;
             const width = String(end).length;
             const snippet = [`--- L${start}-L${end} (of ${totalLines}) ---`];
             for (let ln = start; ln <= end; ln++) {
@@ -21045,14 +21062,14 @@ ERROR: 'ranges' must be a non-empty array of [startLine, endLine] pairs`
             blocks.push(snippet.join("\n"));
           }
           return {
-            kind: "static",
+            kind: hasValidRange ? "static" : "error",
             fullText: `## Slice: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}
 ${blocks.join("\n")}`
           };
         } catch (err) {
           const hint = await maybeDidYouMean(err, absPath);
           return {
-            kind: "static",
+            kind: "error",
             fullText: `## Slice: ${relPath}
 ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
           };
@@ -21109,7 +21126,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
         try {
           const { lines, encoding, stat, rawBytes: rawBytes2 } = await loadLines(absPath);
           const totalLines = lines.length;
-          const statConsistent = Boolean(stat && rawBytes2 === stat.size);
+          const statConsistent = stat && await isStableOutlineRead(absPath, stat, rawBytes2);
           const cachedSymbols = statConsistent && stat ? getCachedOutline(absPath, stat)?.symbols : void 0;
           const allSymbols = cachedSymbols ?? extractSymbolsFromLines(absPath, lines);
           if (!cachedSymbols && statConsistent && stat) {
@@ -21150,6 +21167,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
             }
           }
           const blocks = [];
+          let hasSymbolHit = false;
           for (const rawQuery of req.names) {
             const q = rawQuery.trim();
             const qNorm = normalizeQualifiedSep(q);
@@ -21176,6 +21194,7 @@ Available symbols: ${sample || "(none)"}`
               );
               continue;
             }
+            hasSymbolHit = true;
             const shownHits = hits.slice(0, 3);
             for (const hit of shownHits) {
               const start = Math.max(1, hit.sym.startLine);
@@ -21198,14 +21217,14 @@ Available symbols: ${sample || "(none)"}`
             }
           }
           return {
-            kind: "static",
+            kind: hasSymbolHit ? "static" : "error",
             fullText: `## Symbols: ${relPath} (${totalLines} lines)${formatEncodingTag(encoding)}
 ${blocks.join("\n")}`
           };
         } catch (err) {
           const hint = await maybeDidYouMean(err, absPath);
           return {
-            kind: "static",
+            kind: "error",
             fullText: `## Symbols: ${relPath}
 ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
           };
@@ -21214,6 +21233,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
     );
     sectionEntries.push(...symbolResults);
   }
+  const allSectionsFailed = sectionEntries.every((entry) => entry.kind === "error");
   const separator = "\n\n";
   const sepChars = separator.length * Math.max(0, sectionEntries.length - 1);
   const sepBytes = Buffer.byteLength(separator, "utf8") * Math.max(0, sectionEntries.length - 1);
@@ -21227,7 +21247,8 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
   if (!isOverBudget) {
     return {
       text: sectionEntries.map((s) => s.fullText).join(separator),
-      isError: false
+      isError: false,
+      allSectionsFailed
     };
   }
   const hasSlicesOrSymbols = slices.length > 0 || symbolRequests.length > 0;
@@ -21294,9 +21315,9 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
     }
   }
   if (actualFooter && body.length + actualFooter.length <= maxChars && Buffer.byteLength(body, "utf8") + Buffer.byteLength(actualFooter, "utf8") <= maxBytes) {
-    return { text: `${body}${actualFooter}`, isError: false };
+    return { text: `${body}${actualFooter}`, isError: false, allSectionsFailed };
   }
-  return { text: body, isError: false };
+  return { text: body, isError: false, allSectionsFailed };
 }
 async function runQuickOutline(input) {
   const rawInput = input;
@@ -22019,9 +22040,10 @@ ${hints.join("\n")}` } : rawPrepared;
       const initialRawChars = initialRawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const initialRawBytes = initialRawEntries.reduce((sum, e) => sum + e.byteSize, 0);
       const needsFailFastCollapse = initialRawChars > availChars || initialRawBytes > availBytes;
-      const hasFullFailure = initialRawEntries.some(
+      const failures = initialRawEntries.map(
         (entry) => !entry.notRun && !entry.isFailFastStop && !entry.passed
       );
+      const hasFullFailure = failures.some(Boolean);
       const rawEntries = needsFailFastCollapse ? initialRawEntries.map((entry) => {
         if (!entry.notRun && entry.isFailFastStop) {
           const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
@@ -22058,36 +22080,53 @@ ${hints.join("\n")}` } : rawPrepared;
       const canReserveFullTip = willTruncateFull && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length && bodyByteBudget >= 400 + fullModeTipBytes;
       const reserveTipChars = canReserveFullTip ? fullModeTip.length : 0;
       const reserveTipBytes = canReserveFullTip ? fullModeTipBytes : 0;
-      const fullCharBudgets = computeWaterFillBudgets(
+      const allocateFullBudget = (sizes, budget) => {
+        if (!hasFullFailure || !needsFailFastCollapse) return computeWaterFillBudgets(sizes, budget);
+        const demand = sizes.reduce((sum, size, i) => sum + (failures[i] ? size : 0), 0);
+        const reserve = Math.min(demand, Math.floor(budget * 0.6));
+        const otherCaps = computeWaterFillBudgets(
+          sizes.map((size, i) => failures[i] ? 0 : size),
+          budget - reserve
+        );
+        return computeWaterFillBudgets(
+          sizes.map((size, i) => failures[i] ? size : otherCaps[i]),
+          budget
+        );
+      };
+      const fullCharBudgets = allocateFullBudget(
         rawEntries.map((e) => e.charSize),
         Math.max(0, availChars - reserveTipChars)
       );
-      const fullByteBudgets = computeWaterFillBudgets(
+      const fullByteBudgets = allocateFullBudget(
         rawEntries.map((e) => e.byteSize),
         Math.max(0, availBytes - reserveTipBytes)
       );
       blocks = rawEntries.map((entry, idx) => {
-        if (entry.notRun) return entry.block;
         const charShare = fullCharBudgets[idx] ?? 0;
         const byteShare = fullByteBudgets[idx] ?? 0;
+        const fit = (text2) => sliceUtf8Bytes(sliceSafeChars(text2, charShare), byteShare);
+        if (entry.notRun) return hasFullFailure ? fit(entry.block) : entry.block;
         if (entry.charSize <= charShare && entry.byteSize <= byteShare) {
           return entry.fullBlock;
         }
         truncated = true;
         fullModeTruncated = true;
-        if (entry.isFailFastStop) {
-          const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
-          if (compactLine.length <= charShare && Buffer.byteLength(compactLine, "utf8") <= byteShare) {
-            return compactLine;
-          }
-          return sliceUtf8Bytes(sliceSafeChars(compactLine, charShare), byteShare);
+        if (entry.isFailFastStop || hasFullFailure && entry.passed) {
+          return fit(entry.headerLine);
         }
-        const prefix = formatCmdHeaderPrefix(
+        let prefix = formatCmdHeaderPrefix(
           entry.headerLine,
           entry.echoCmd,
           charShare,
           byteShare
         );
+        if (failures[idx]) {
+          const headerChars = charShare - Math.min(entry.rawBody.length, Math.floor(charShare / 2), 120);
+          const headerBytes = byteShare - Math.min(Buffer.byteLength(entry.rawBody), Math.floor(byteShare / 2), 120);
+          if (prefix.length > headerChars || Buffer.byteLength(prefix) > headerBytes) {
+            prefix = sliceUtf8Bytes(sliceSafeChars(entry.headerLine, headerChars - 1), headerBytes - 1) + "\n";
+          }
+        }
         const allowedChars = Math.max(0, charShare - prefix.length);
         const allowedBytes = Math.max(
           0,
@@ -23551,6 +23590,7 @@ function shouldCliExitNonZero(tool, result) {
     return /(?:^|\n)Verify \[(?:FAIL|TIMEOUT|ERROR)\b/.test(result.text);
   }
   if (tool === "quick_outline" || tool === "read_slices") {
+    if (result.allSectionsFailed !== void 0) return result.allSectionsFailed;
     const sections = result.text.split(/(?=(?:^|\n)## (?:Outline|Skeleton|Slice|Symbols): )/).map((s) => s.replace(/^\n+/, "")).filter((s) => /^## (?:Outline|Skeleton|Slice|Symbols): /.test(s));
     if (sections.length === 0) return false;
     return sections.every(isOutlineOrSliceErrorSection);
@@ -25165,7 +25205,7 @@ function buildApplyEditsToolDefinition(compat) {
       required: ["path"]
     }
   };
-  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max, CI=1). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
+  const baseDesc = `Atomic edits. One edits entry per file. Copy exact target text. Omit line bounds for a unique target (1-based). bestEffort writes valid files. dryRun validates only. verify runs in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max, CI=1). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list.`;
   return {
     name: "apply_edits",
     description: preferStringEdits ? baseDesc : `${baseDesc} Use create XOR hunks; overwrite replaces files; replaceAll covers scope.`,
@@ -25335,7 +25375,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "batch_search",
-        description: "Parallel search. type: text|regex|symbol|related|fuzzy|glob(*/{a,b}, no |)|git(read-only). outputMode (not type): content|files_with_matches|count. Per-query dir: path (alias cwd); abs cwd if no roots/list. symbol=def-first; related=imports/tests; enclosing expands fn/class; skips lockfiles, *.min.*, *.map. Defaults: outputMode=content, contextLines=0(<=20), maxResults=40, maxChars=8500 (8800B).",
+        description: "Parallel text|regex|symbol|related|fuzzy|glob(*/{a,b}, no |)|git(read-only). outputMode (not type): content|files_with_matches|count. Query path (alias cwd). Abs cwd if no roots/list. symbol=def-first, related=imports/tests, enclosing=fn/class. Skips lockfiles, *.min.*, *.map. Defaults: content, contextLines=0(<=20), maxResults=40, maxChars=8500 (8800B).",
         inputSchema: {
           type: "object",
           properties: {

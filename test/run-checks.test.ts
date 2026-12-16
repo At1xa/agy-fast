@@ -4840,6 +4840,48 @@ describe("run_checks", () => {
       });
       assert.match(allPassOverflow.text, /P1_WARN_0/);
       assert.match(allPassOverflow.text, /P2_WARN_0/);
+
+      // A full batch of PASS summaries must leave room for the failure body.
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-full-collapse-"));
+      try {
+        await fs.writeFile(path.join(dir, "noisy.mjs"), 'console.log("P".repeat(200));\n', "utf8");
+        await fs.writeFile(path.join(dir, "fail.mjs"), 'console.error("FAIL_DIAG"); process.exit(1);\n', "utf8");
+
+        const tightRes = await runChecks({
+          cwd: dir,
+          outputMode: "full",
+          maxChars: 520,
+          commands: [
+            ...Array.from({ length: 11 }, (_, idx) => ({
+              name: `p${idx + 1}`,
+              command: "node noisy.mjs",
+            })),
+            { name: "fail", command: "node fail.mjs" },
+          ],
+        });
+        assert.ok(tightRes.text.length <= 520);
+        assert.match(tightRes.text, /FAIL_DIAG/);
+        assert.doesNotMatch(tightRes.text, /\$ node noisy\.mjs/);
+        assert.doesNotMatch(tightRes.text, /\npass/);
+
+        const multipleFailures = await runChecks({
+          cwd: dir,
+          outputMode: "full",
+          maxChars: 600,
+          commands: [
+            { name: "first", command: "node fail.mjs" },
+            ...Array.from({ length: 10 }, (_, idx) => ({
+              name: `pass-${idx}-${"检查".repeat(60)}`,
+              command: "node noisy.mjs",
+            })),
+            { name: "last", command: "node fail.mjs" },
+          ],
+        });
+        assert.ok(multipleFailures.text.length <= 600);
+        assert.equal(multipleFailures.text.match(/FAIL_DIAG/g)?.length, 2, multipleFailures.text);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
     } finally {
       if (prevSpill === undefined) delete process.env.AGY_FAST_SPILL;
       else process.env.AGY_FAST_SPILL = prevSpill;

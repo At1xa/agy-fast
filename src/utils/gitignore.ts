@@ -596,6 +596,7 @@ export async function findGitRoot(
 }
 
 export interface AncestorIgnoreContext {
+  inGitRepo: boolean;
   /** POSIX path of searchRoot relative to ancestor root ("" if equal or none). */
   rootPrefix: string;
   /** Rules from `.git/info/exclude` and ancestor ignore files strictly above searchRoot. */
@@ -628,11 +629,11 @@ export async function loadAncestorIgnoreContext(
       rules.push(...(await loadSingleIgnoreFile(excludePath, "", 0, ioOpts)));
     }
     if (gitRoot === resolved) {
-      return { rootPrefix: "", rules };
+      return { rootPrefix: "", rules, inGitRepo: true };
     }
     const relToRoot = path.relative(gitRoot, resolved).split(path.sep).join("/");
     if (!relToRoot || relToRoot === "." || relToRoot.startsWith("..") || path.isAbsolute(relToRoot)) {
-      return { rootPrefix: "", rules };
+      return { rootPrefix: "", rules, inGitRepo: true };
     }
 
     const segments = relToRoot.split("/");
@@ -654,7 +655,7 @@ export async function loadAncestorIgnoreContext(
       curRel = curRel ? `${curRel}/${segments[i]!}` : segments[i]!;
     }
 
-    return { rootPrefix: relToRoot, rules };
+    return { rootPrefix: relToRoot, rules, inGitRepo: true };
   }
 
   // Non-git fallback: when `path: "subdir"` is scoped inside `cwd` (`boundaryRoot`),
@@ -687,11 +688,11 @@ export async function loadAncestorIgnoreContext(
         curDir = path.join(curDir, segments[i]!);
         curRel = curRel ? `${curRel}/${segments[i]!}` : segments[i]!;
       }
-      return { rootPrefix: relToBoundary, rules };
+      return { rootPrefix: relToBoundary, rules, inGitRepo: false };
     }
   }
 
-  return { rootPrefix: "", rules: [] };
+  return { rootPrefix: "", rules: [], inGitRepo: false };
 }
 
 export async function loadSingleIgnoreFile(

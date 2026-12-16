@@ -2,10 +2,10 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { SymbolEntry } from "../tools/outliners/index.js";
 import { execBinaryAsync, withNonInteractiveGitEnv } from "./exec-utils.js";
-import { DEFAULT_IGNORE_DIRS, isLikelyBinary, resolvePath, toPosixPath } from "./fs-utils.js";
+import { DEFAULT_IGNORE_DIRS, decodeTextBuffer, isLikelyBinary, resolvePath, toPosixPath } from "./fs-utils.js";
 import { sliceSafeChars } from "./output-filter.js";
 import { formatDidYouMeanSuffix, isEnoentError } from "./path-suggest.js";
-import { getCachedOutline, setCachedOutline } from "./workspace-cache.js";
+import { getCachedOutline, isStableOutlineRead, setCachedOutline } from "./workspace-cache.js";
 
 export interface SmartSearchLine {
   lineNumber: number;
@@ -424,16 +424,15 @@ export async function buildEnclosingSection(params: {
       const st = await fs.stat(abs);
       if (!st.isFile() || st.size > MAX_FILE_BYTES) return;
       const buf = await fs.readFile(abs);
-      if (isLikelyBinary(buf)) return;
-      const raw = buf.toString("utf8");
-      const content = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+      const { content, encoding } = decodeTextBuffer(buf, { filePath: abs, allowLegacyEncoding: true });
       const lines = content.replace(/\r\n/g, "\n").split("\n");
-      const cached = useOutlineCache ? getCachedOutline(abs, st) : null;
+      const cacheable = useOutlineCache && await isStableOutlineRead(abs, st, buf.length);
+      const cached = cacheable ? getCachedOutline(abs, st) : null;
       const symbols = cached ? cached.symbols : extractSymbols(abs, content);
-      if (useOutlineCache && !cached && buf.length === st.size && !raw.includes("\uFFFD")) {
+      if (cacheable && !cached && !content.includes("\uFFFD")) {
         setCachedOutline(abs, st, {
           lineCount: lines.length,
-          encoding: "utf-8",
+          encoding,
           symbols,
         });
       }

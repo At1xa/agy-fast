@@ -12,6 +12,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Claude Code: tools load up front instead of behind tool search (`src/protocol/mcp.ts`, `src/mcp-server-core.ts`, `src/utils/host-compat.ts`)**
   - `tools/list` now sets `_meta["anthropic/alwaysLoad"] = true` on every tool when the MCP `clientInfo.name` is `claude-code`, so Claude Code no longer defers `agy-fast` tools. Set `AGY_FAST_ALWAYS_LOAD=0` to opt out (`1` forces it for any client). README documents `claude mcp add` and the `alwaysLoad` config fallback for older Claude Code versions.
 
+### Fixed
+
+- Config changes check the copied plugin manifest before writing. Upgrades and isolated copies keep the installed release's rules and default backup.
+- Node content search honors explicit file globs and applies `.gitignore` only inside repositories, matching ripgrep. Fuzzy searches reuse workspace-relative paths to reduce memory use under concurrency. Enclosing searches verify that files stayed unchanged during reads and use the same decoding as outlines.
+- CLI symbol lookups determine success before output truncation. Mixed `run_checks` batches reserve space for failures even with many passing commands.
+- Startup snapshots exclude negative workspace patterns from package counts and scope samples. Claude Code tool definitions stay within 1,280 bytes including `alwaysLoad` metadata.
+
 ## [0.3.5] - 2026-12-08
 
 ### Added
