@@ -41,6 +41,11 @@ const SPILL_SCAN_MAX_ENTRIES = 200;
 const SPILL_CONFIG_MAX_BYTES = 64 * 1024;
 const SPILL_DISABLED_VALUES = new Set(["0", "off", "false", "no"]);
 const SPILL_ENABLED_VALUES = new Set(["1", "on", "true", "yes"]);
+const SWARM_RULES_START_MARKER = "<!-- agy-fast:swarm-cli:start -->";
+const SWARM_RULES_END_MARKER = "<!-- agy-fast:swarm-cli:end -->";
+const SWARM_RULES_EXCLUDE_START = "# agy-fast:swarm-cli:start";
+const SWARM_RULES_EXCLUDE_END = "# agy-fast:swarm-cli:end";
+const SWARM_RULES_STATE_FILENAME = "swarm-rules-state.json";
 const STAGING_DIR_RE = /^staging-\d+-\d+$/;
 const DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 const DEFAULT_CHECK_INTERVAL_HOURS = 4;
@@ -63,6 +68,7 @@ const CONFIG_PREFERENCE_KEYS = [
   "rulesProfile",
   "nodePath",
   "spill",
+  "swarmRules",
 ];
 const KNOWN_COMMANDS = new Set([
   "install",
@@ -256,6 +262,17 @@ function parseSpillConfigValue(val) {
     if (SPILL_ENABLED_VALUES.has(norm)) return true;
   }
   return null;
+}
+
+function parseSwarmRulesFlagValue(raw) {
+  const norm = String(raw ?? "").trim().toLowerCase();
+  if (norm === "on" || norm === "true" || norm === "1" || norm === "yes") return true;
+  if (norm === "off" || norm === "false" || norm === "0" || norm === "no") return false;
+  return null;
+}
+
+function parseSwarmRulesConfigValue(val) {
+  return parseSpillConfigValue(val);
 }
 
 const EPHEMERAL_NODE_PATH_RE = /(?:^|[\\/])fnm_multishells?(?:[_\\/]|$)/i;
@@ -903,6 +920,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   const savedRulesProfile = parseRulesProfileValue(cfg.rulesProfile) || null;
   const savedNodePath = parseNodePathValue(cfg.nodePath, env) || null;
   const savedSpill = parseSpillConfigValue(cfg.spill);
+  const savedSwarmRules = parseSwarmRulesConfigValue(cfg.swarmRules);
 
   const envAutoUpdate = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
   const envInterval = parseIntervalHours(env.AGY_FAST_UPDATE_INTERVAL_HOURS, {
@@ -917,6 +935,9 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   const envNodePath = parseNodePathValue(env.AGY_FAST_NODE_PATH, env);
   const rawEnvSpill = typeof env.AGY_FAST_SPILL === "string" ? env.AGY_FAST_SPILL.trim() : "";
   const envSpill = rawEnvSpill ? !SPILL_DISABLED_VALUES.has(rawEnvSpill.toLowerCase()) : null;
+  const rawEnvSwarmRules =
+    typeof env.AGY_FAST_SWARM_RULES === "string" ? env.AGY_FAST_SWARM_RULES.trim() : "";
+  const envSwarmRules = rawEnvSwarmRules ? parseSwarmRulesFlagValue(rawEnvSwarmRules) : null;
 
   const saved = {
     autoUpdate: savedAutoUpdate,
@@ -929,6 +950,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     rulesProfile: savedRulesProfile,
     ...(savedNodePath ? { nodePath: savedNodePath } : {}),
     spill: savedSpill,
+    swarmRules: savedSwarmRules,
   };
 
   const effective = {
@@ -942,6 +964,8 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     rulesProfile: envRulesProfile || savedRulesProfile || "default",
     ...(envNodePath || savedNodePath ? { nodePath: envNodePath || savedNodePath } : {}),
     spill: envSpill !== null ? envSpill : savedSpill !== null ? savedSpill : true,
+    swarmRules:
+      envSwarmRules !== null ? envSwarmRules : savedSwarmRules !== null ? savedSwarmRules : false,
   };
 
   const envOverrides = {};
@@ -955,6 +979,7 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   if (envRulesProfile) envOverrides.rulesProfile = "AGY_FAST_RULES_PROFILE";
   if (envNodePath) envOverrides.nodePath = "AGY_FAST_NODE_PATH";
   if (envSpill !== null) envOverrides.spill = "AGY_FAST_SPILL";
+  if (envSwarmRules !== null) envOverrides.swarmRules = "AGY_FAST_SWARM_RULES";
 
   const invalidEnvOverrides = {};
   if (typeof env.AGY_FAST_REPO === "string" && env.AGY_FAST_REPO.trim() && !envRepoUrl) {
@@ -1083,6 +1108,7 @@ function parseArgs(argv) {
   let rulesProfile = "";
   let nodePath = "";
   let spill = null;
+  let swarmRules = null;
   let mcpHost = "";
   let mcpToolsRaw = null;
   let schemaCompat = "";
@@ -1297,6 +1323,22 @@ function parseArgs(argv) {
         );
       }
       spill = parsedSpill;
+    } else if (matchFlag(a, "--swarm-rules")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--swarm-rules",
+        false,
+        "Missing value after --swarm-rules (expected: on | off | true | false | 1 | 0)",
+      );
+      i = nextIdx;
+      const parsedSwarmRules = parseSwarmRulesFlagValue(value);
+      if (parsedSwarmRules === null) {
+        throw new Error(
+          `Invalid value after --swarm-rules '${value}' (expected: on | off | true | false | 1 | 0)`,
+        );
+      }
+      swarmRules = parsedSwarmRules;
     } else if (matchFlag(a, "--host")) {
       const { value, nextIdx } = consumeFlagValue(
         args,
@@ -1436,6 +1478,7 @@ function parseArgs(argv) {
     rulesProfile,
     nodePath,
     spill,
+    swarmRules,
     mcpHost,
     mcpToolsRaw,
     schemaCompat,
@@ -1493,6 +1536,7 @@ function validateCommandOptions(opts) {
   if (opts.repoUrl || opts.clearRepoUrl) configMutationFlags.push("--repo");
   if (opts.editsFormat) configMutationFlags.push("--edits-format");
   if (opts.spill !== null) configMutationFlags.push("--spill");
+  if (opts.swarmRules !== null) configMutationFlags.push("--swarm-rules");
 
   if (
     configMutationFlags.length > 0 &&
@@ -1549,7 +1593,7 @@ function validateCommandOptions(opts) {
       opts.nodePath)
   ) {
     throw new Error(
-      "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --rules-profile, --node-path, --spill).",
+      "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --rules-profile, --node-path, --spill, --swarm-rules).",
     );
   }
   if (opts.nodePath && opts.nodePath !== "auto" && opts.nodePath !== "node") {
@@ -1624,9 +1668,10 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --profile full|readonly|minimal
                                 Configure enabled MCP tool preset (default full)
   --rules-profile default|compact
-                                Configure always-on rules/AGENTS.md preset (default ~7.6 KB; compact ~2.3 KB)
+                                Configure always-on rules/AGENTS.md preset (default ~7.6 KB; compact ~2.5 KB)
   --node-path auto|node|<path>  Pin Node.js executable in copied configs (default auto)
   --spill on|off                Save >8.8 KB tool outputs to private spill cache (default on)
+  --swarm-rules on|off          Inject compact Swarm worker CLI rules into workspace GEMINI.md on SessionStart (default off; git-safe via .git/info/exclude, skips tracked GEMINI.md)
   --reset                       (config) Clear persisted preferences in config.json
   --json                        (doctor, status, config) Emit structured JSON output
   --host <target>               (mcp-config) Target JSON format: mcp-only | json | generic | antigravity
@@ -2399,11 +2444,7 @@ async function installBinShims(resolvedPluginDir, opts) {
   const skipped = [];
   const targetPluginCompare = await canonicalizeEntryComparePath(resolvedPluginDir);
   if (process.platform === "win32") {
-    const resolvedPs1Node = resolveNodeCommandForPlugin({
-      modeOrPath: opts.nodePath || "auto",
-    }).command;
-    const ps1NodeExecutable =
-      resolvedPs1Node && resolvedPs1Node !== "node" ? resolvedPs1Node : null;
+    const ps1NodeExecutable = await resolveWindowsPs1NodeExecutable(opts.nodePath);
     const ps1Policy = probeWindowsPowerShellExecutionPolicy();
     const eligibleForPs1 = [];
     for (const spec of BIN_SHIM_SPECS) {
@@ -2979,7 +3020,7 @@ function renderCompactPluginRules() {
     "",
     "## 3. Images & Subagents",
     "- **`>150k` / bulk images**: Delegate image audits to a subagent returning text-only findings.",
-    '- **Subagents / Swarm**: Brief `quick_outline(mode: "skeleton")`/`batch_search` before large files + `agy-fast-mcp --cli <search|outline|slice|edit|check>`.',
+    "- **Subagents / Swarm (no MCP/rules)**: In every read/edit/QA brief, pass `agy-fast-mcp --cli <search|outline|slice|edit|check>` (never MCP names alone; `outline --skeleton`/`search` first).",
     "",
     "> Personal overrides: `rules/AGENTS.local.md` (`---\\ntrigger: always_on\\n---`, preserved on updates).",
     "",
@@ -3006,14 +3047,24 @@ async function resolveEffectiveToolLoading(explicitOverride = "") {
   return parseToolLoadingValue(cfg.toolLoading) || "eager";
 }
 
-async function resolveEffectiveNodePath(explicitOverride = "") {
-  const explicit = parseNodePathValue(explicitOverride);
+async function resolveEffectiveNodePath(explicitOverride = "", env = process.env) {
+  const explicit = parseNodePathValue(explicitOverride, env);
   if (explicit) return explicit;
-  const fromEnv = parseNodePathValue(process.env.AGY_FAST_NODE_PATH || "");
+  const fromEnv = parseNodePathValue(env.AGY_FAST_NODE_PATH || "", env);
   if (fromEnv) return fromEnv;
-  const cfgPath = path.join(getUpdaterCacheDir(), "config.json");
+  const customCache = typeof env.AGY_FAST_CACHE_DIR === "string" ? env.AGY_FAST_CACHE_DIR.trim() : "";
+  const cfgPath = path.join(customCache ? path.resolve(customCache) : getUpdaterCacheDir(), "config.json");
   const cfg = (await readJsonSafe(cfgPath)) || {};
-  return parseNodePathValue(cfg.nodePath) || "auto";
+  return parseNodePathValue(cfg.nodePath, env) || "auto";
+}
+
+async function resolveWindowsPs1NodeExecutable(explicitNodePath = "", env = process.env) {
+  const effectiveNodePath = await resolveEffectiveNodePath(explicitNodePath, env);
+  const resolved = resolveNodeCommandForPlugin({
+    modeOrPath: effectiveNodePath,
+    env,
+  }).command;
+  return resolved && resolved !== "node" ? resolved : null;
 }
 
 async function resolveEffectiveToolProfile(explicitOverride = "") {
@@ -3199,6 +3250,10 @@ async function applyRulesProfileToCopiedPluginDir(
   const effectiveProfile = parseRulesProfileValue(rulesProfile) || "default";
   const rulesPath = path.join(pluginDir, "rules", "AGENTS.md");
   const backupPath = path.join(pluginDir, "scripts", ".rules-default.md");
+  const sourceBackupPath =
+    defaultSourcePath && path.basename(path.dirname(defaultSourcePath)) === "rules"
+      ? path.join(path.dirname(path.dirname(defaultSourcePath)), "scripts", ".rules-default.md")
+      : null;
   let currentContent = null;
   try {
     currentContent = await fs.readFile(rulesPath, "utf8");
@@ -3210,7 +3265,7 @@ async function applyRulesProfileToCopiedPluginDir(
   // passes use the installed release's rules and backup, even from an older CLI.
   let defaultContent = null;
   let fromBackup = false;
-  for (const candidate of [defaultSourcePath, rulesPath, backupPath]) {
+  for (const candidate of [defaultSourcePath, sourceBackupPath, rulesPath, backupPath]) {
     if (!candidate) continue;
     try {
       const text = candidate === rulesPath ? currentContent : await fs.readFile(candidate, "utf8");
@@ -4418,6 +4473,229 @@ async function inspectSpillCache() {
   return result;
 }
 
+function findMarkedSpanInText(text, startMarker, endMarker) {
+  const start = text.indexOf(startMarker);
+  if (start === -1) return null;
+  const endPos = text.indexOf(endMarker, start + startMarker.length);
+  if (endPos === -1) return null;
+  return { start, end: endPos + endMarker.length };
+}
+
+function stripMarkedBlockInText(existing, startMarker, endMarker) {
+  const span = findMarkedSpanInText(existing, startMarker, endMarker);
+  if (!span) {
+    return { content: existing, removed: false, isEmpty: existing.trim().length === 0 };
+  }
+  const eol = existing.includes("\r\n") ? "\r\n" : "\n";
+  const before = existing.slice(0, span.start).replace(/(?:\r?\n)+$/, "");
+  const after = existing.slice(span.end).replace(/^(?:\r?\n)+/, "");
+  let content = "";
+  if (before && after) {
+    content = `${before}${eol}${eol}${after}`;
+    if (!content.endsWith(eol)) content += eol;
+  } else if (before) {
+    content = `${before}${eol}`;
+  } else if (after) {
+    content = after;
+    if (!content.endsWith(eol)) content += eol;
+  }
+  return { content, removed: true, isEmpty: content.trim().length === 0 };
+}
+
+async function removeManagedGitInfoExcludeEntry(excludePath, entry) {
+  try {
+    const st = await tryLstat(excludePath);
+    if (!st || st.isSymbolicLink() || !st.isFile()) return false;
+    const existing = await fs.readFile(excludePath, "utf8");
+    const span = findMarkedSpanInText(
+      existing,
+      SWARM_RULES_EXCLUDE_START,
+      SWARM_RULES_EXCLUDE_END,
+    );
+    if (!span) return false;
+    const body = existing.slice(
+      span.start + SWARM_RULES_EXCLUDE_START.length,
+      span.end - SWARM_RULES_EXCLUDE_END.length,
+    );
+    const remaining = body
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && l !== entry);
+    if (remaining.length === 0) {
+      const stripped = stripMarkedBlockInText(
+        existing,
+        SWARM_RULES_EXCLUDE_START,
+        SWARM_RULES_EXCLUDE_END,
+      );
+      if (stripped.removed) {
+        await writeFileAtomically(excludePath, stripped.content);
+        return true;
+      }
+      return false;
+    }
+    const eol = existing.includes("\r\n") ? "\r\n" : "\n";
+    const nextBlock = [
+      SWARM_RULES_EXCLUDE_START,
+      ...remaining,
+      SWARM_RULES_EXCLUDE_END,
+    ].join(eol);
+    const next = `${existing.slice(0, span.start)}${nextBlock}${existing.slice(span.end)}`;
+    if (next !== existing) {
+      await writeFileAtomically(excludePath, next);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function inspectSwarmRulesStatus() {
+  const paths = resolveSpillCachePaths();
+  const rawEnv = process.env.AGY_FAST_SWARM_RULES?.trim() || "";
+  const customCache = process.env.AGY_FAST_CACHE_DIR?.trim() || "";
+  const geminiHome = process.env.GEMINI_HOME?.trim() || "";
+  const result = {
+    enabled: false,
+    source: "default",
+    envValue: null,
+    ...(rawEnv ? { envOverride: "AGY_FAST_SWARM_RULES" } : {}),
+    trackedCount: 0,
+    activeCount: 0,
+    statePath: paths?.cacheDir ? path.join(paths.cacheDir, SWARM_RULES_STATE_FILENAME) : null,
+  };
+
+  const primaryCheck = paths
+    ? await verifySafeCacheDir(paths.cacheDir, paths.strictDirs.slice(0, -1))
+    : { safeDir: null, unsafe: false };
+  const updaterCacheDir = getUpdaterCacheDir();
+  const sameAsPrimary =
+    Boolean(paths?.cacheDir) &&
+    toComparePath(updaterCacheDir) === toComparePath(paths.cacheDir);
+  let updaterCheck = primaryCheck;
+  if (!sameAsPrimary) {
+    const updaterOwnedDirs = customCache
+      ? [updaterCacheDir]
+      : [path.dirname(updaterCacheDir), updaterCacheDir];
+    updaterCheck = await verifySafeCacheDir(updaterCacheDir, updaterOwnedDirs);
+  }
+
+  const parsedEnv = rawEnv ? parseSwarmRulesFlagValue(rawEnv) : null;
+  if (parsedEnv !== null) {
+    result.enabled = parsedEnv;
+    result.source = "env";
+    result.envValue = rawEnv;
+  } else {
+    const primaryCfg = primaryCheck.safeDir
+      ? await readSafeCacheConfigJson(primaryCheck.safeDir)
+      : null;
+    const primaryVal = primaryCfg ? parseSwarmRulesConfigValue(primaryCfg.swarmRules) : null;
+    if (primaryVal !== null) {
+      result.enabled = primaryVal;
+      result.source = "config";
+    } else if (!customCache && geminiHome && updaterCheck.safeDir) {
+      const updaterCfg = await readSafeCacheConfigJson(updaterCheck.safeDir);
+      const updaterVal = updaterCfg ? parseSwarmRulesConfigValue(updaterCfg.swarmRules) : null;
+      if (updaterVal !== null) {
+        result.enabled = updaterVal;
+        result.source = "config";
+      }
+    }
+  }
+
+  if (primaryCheck.safeDir) {
+    const statePath = path.join(primaryCheck.safeDir, SWARM_RULES_STATE_FILENAME);
+    result.statePath = statePath;
+    try {
+      const st = await tryLstat(statePath);
+      if (st && isSafeOwnedEntry(st, "file") && st.size <= SPILL_CONFIG_MAX_BYTES * 4) {
+        const parsed = JSON.parse(await fs.readFile(statePath, "utf8"));
+        const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+        result.trackedCount = entries.length;
+        for (const entry of entries) {
+          if (typeof entry?.filePath !== "string") continue;
+          const fst = await tryLstat(entry.filePath);
+          if (fst && !fst.isSymbolicLink() && fst.isFile()) {
+            result.activeCount++;
+          }
+        }
+      }
+    } catch {
+      // Read-only fail-open
+    }
+  }
+
+  return result;
+}
+
+async function cleanupTrackedSwarmRulesFromCache() {
+  const summary = {
+    cleanedFiles: 0,
+    deletedFiles: 0,
+    cleanedExcludes: 0,
+    remainingEntries: 0,
+  };
+  const paths = resolveSpillCachePaths();
+  if (!paths?.cacheDir) return summary;
+  const primaryCheck = await verifySafeCacheDir(paths.cacheDir, paths.strictDirs.slice(0, -1));
+  if (!primaryCheck.safeDir) return summary;
+  const statePath = path.join(primaryCheck.safeDir, SWARM_RULES_STATE_FILENAME);
+  let entries = [];
+  try {
+    const st = await tryLstat(statePath);
+    if (!st || !isSafeOwnedEntry(st, "file") || st.size > SPILL_CONFIG_MAX_BYTES * 4) {
+      return summary;
+    }
+    const parsed = JSON.parse(await fs.readFile(statePath, "utf8"));
+    entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+  } catch {
+    return summary;
+  }
+
+  const remaining = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry.filePath !== "string") continue;
+    try {
+      const fst = await tryLstat(entry.filePath);
+      if (fst && !fst.isSymbolicLink() && fst.isFile()) {
+        const raw = await fs.readFile(entry.filePath, "utf8");
+        const stripped = stripMarkedBlockInText(
+          raw,
+          SWARM_RULES_START_MARKER,
+          SWARM_RULES_END_MARKER,
+        );
+        if (stripped.removed) {
+          if (entry.createdFile && stripped.isEmpty) {
+            await fs.unlink(entry.filePath);
+            summary.deletedFiles++;
+          } else {
+            await writeFileAtomically(entry.filePath, stripped.content);
+            summary.cleanedFiles++;
+          }
+        }
+      }
+      if (entry.excludePath && entry.excludeEntry) {
+        if (await removeManagedGitInfoExcludeEntry(entry.excludePath, entry.excludeEntry)) {
+          summary.cleanedExcludes++;
+        }
+      }
+    } catch {
+      remaining.push(entry);
+    }
+  }
+
+  summary.remainingEntries = remaining.length;
+  if (remaining.length === 0) {
+    await fs.unlink(statePath).catch(() => {});
+  } else {
+    await writeFileAtomically(
+      statePath,
+      `${JSON.stringify({ version: 1, entries: remaining }, null, 2)}\n`,
+    ).catch(() => {});
+  }
+  return summary;
+}
+
 async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const emitJson = Boolean(doctorOpts.json);
   const printText = !quiet && !emitJson;
@@ -4476,6 +4754,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     isolatedProfiles: [],
     binShims: [],
     spillCache: null,
+    swarmRules: null,
     localStorage: null,
     hostHygiene: null,
     localRules: null,
@@ -4796,6 +5075,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   };
   report.isolatedProfiles = isolatedProfiles;
   report.spillCache = await inspectSpillCache();
+  report.swarmRules = await inspectSwarmRulesStatus();
   report.localStorage = doctorOpts.checkStorage
     ? await inspectLocalAntigravityStorage()
     : null;
@@ -5045,6 +5325,18 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       const spillEnvTag = sc.source === "env" ? " [env: AGY_FAST_SPILL]" : "";
       console.log(
         `  - Spill cache : ${sc.enabled ? "on" : "off"} (${spillParts.join("; ")})${spillEnvTag}`,
+      );
+    }
+    const sr = report.swarmRules;
+    if (sr) {
+      const srEnvTag = sr.source === "env" ? " [env: AGY_FAST_SWARM_RULES]" : "";
+      const srDetail = sr.enabled
+        ? `workspace GEMINI.md via SessionStart; ${sr.activeCount} active workspace(s)`
+        : sr.activeCount > 0
+          ? `${sr.activeCount} workspace GEMINI.md still tracked`
+          : "opt-in via --swarm-rules on";
+      console.log(
+        `  - Swarm rules : ${sr.enabled ? "on" : "off"} (${srDetail})${srEnvTag}`,
       );
     }
 
@@ -5532,7 +5824,8 @@ async function runInstall(opts) {
     opts.toolProfile ||
     opts.rulesProfile ||
     opts.nodePath ||
-    opts.spill !== null
+    opts.spill !== null ||
+    opts.swarmRules !== null
   ) {
     const patch = {};
     const deleteKeys = [];
@@ -5548,7 +5841,11 @@ async function runInstall(opts) {
     if (opts.nodePath === "auto") deleteKeys.push("nodePath");
     else if (opts.nodePath) patch.nodePath = opts.nodePath;
     if (opts.spill !== null) patch.spill = opts.spill;
+    if (opts.swarmRules !== null) patch.swarmRules = opts.swarmRules;
     await writeUpdaterConfigFile(patch, { deleteKeys });
+    if (opts.swarmRules === false) {
+      await cleanupTrackedSwarmRulesFromCache();
+    }
   }
 
   let shimInstallRes = null;
@@ -5624,6 +5921,7 @@ async function runConfig(opts) {
     if (opts.nodePath === "auto") deleteKeys.push("nodePath");
     else if (opts.nodePath) patch.nodePath = opts.nodePath;
     if (opts.spill !== null) patch.spill = opts.spill;
+    if (opts.swarmRules !== null) patch.swarmRules = opts.swarmRules;
 
     if (Object.keys(patch).length > 0 || deleteKeys.length > 0) {
       const res = await writeUpdaterConfigFile(patch, { deleteKeys });
@@ -5741,6 +6039,15 @@ async function runConfig(opts) {
     }
   }
 
+  let swarmRulesCleanupNote = "";
+  if (opts.swarmRules === false || opts.reset) {
+    const cleaned = await cleanupTrackedSwarmRulesFromCache();
+    const totalFiles = cleaned.cleanedFiles + cleaned.deletedFiles;
+    if (totalFiles > 0 || cleaned.cleanedExcludes > 0) {
+      swarmRulesCleanupNote = `Cleaned Swarm CLI rules from ${totalFiles} workspace GEMINI.md file(s) (${cleaned.deletedFiles} deleted, ${cleaned.cleanedFiles} stripped, ${cleaned.cleanedExcludes} git exclude(s) removed).`;
+    }
+  }
+
   let tagPinNote = "";
   if (clearedCustomRepo) {
     const statePath = await getUpdaterStatePath(resolvedDst);
@@ -5765,6 +6072,7 @@ async function runConfig(opts) {
       ...(Object.keys(invalidEnvOverrides).length > 0 ? { invalidEnvOverrides } : {}),
       ...(appliedToolLoadingNote ? { appliedToolLoadingNote } : {}),
       ...(appliedRulesProfileNote ? { appliedRulesProfileNote } : {}),
+      ...(swarmRulesCleanupNote ? { swarmRulesCleanupNote } : {}),
       ...(tagPinNote ? { tagPinNote } : {}),
     };
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
@@ -5786,6 +6094,9 @@ async function runConfig(opts) {
     console.log(
       `  - spill             : ${effective.spill ? "on (save >8.8 KB tool outputs to private cache)" : "off"}${envNote("spill")}`,
     );
+    console.log(
+      `  - swarmRules        : ${effective.swarmRules ? "on (inject workspace GEMINI.md via SessionStart)" : "off"}${envNote("swarmRules")}`,
+    );
     if (invalidEnvOverrides.repoUrl) {
       const compactBadRepo = invalidEnvOverrides.repoUrl.value.replace(/\s+/g, " ").slice(0, 80);
       console.log(
@@ -5806,6 +6117,9 @@ async function runConfig(opts) {
     }
     if (appliedRulesProfileNote) {
       console.log(`  ${appliedRulesProfileNote}`);
+    }
+    if (swarmRulesCleanupNote) {
+      console.log(`  ${swarmRulesCleanupNote}`);
     }
     if (tagPinNote) {
       console.log(`  ${tagPinNote}`);
@@ -5868,7 +6182,8 @@ async function runUpdate(opts) {
       opts.toolProfile ||
       opts.rulesProfile ||
       opts.nodePath ||
-      opts.spill !== null)
+      opts.spill !== null ||
+      opts.swarmRules !== null)
   ) {
     const patch = {};
     const deleteKeys = [];
@@ -5881,7 +6196,11 @@ async function runUpdate(opts) {
     if (opts.nodePath === "auto") deleteKeys.push("nodePath");
     else if (opts.nodePath) patch.nodePath = opts.nodePath;
     if (opts.spill !== null) patch.spill = opts.spill;
+    if (opts.swarmRules !== null) patch.swarmRules = opts.swarmRules;
     await writeUpdaterConfigFile(patch, { deleteKeys });
+    if (opts.swarmRules === false) {
+      await cleanupTrackedSwarmRulesFromCache();
+    }
   }
 
   // Prefer the updater paired with this install.mjs so new CLI flags (e.g. --skip-version)
@@ -6322,6 +6641,14 @@ async function runUninstall(opts) {
       }
     }
   }
+
+  const swarmCleanup = await cleanupTrackedSwarmRulesFromCache();
+  const totalCleaned = swarmCleanup.cleanedFiles + swarmCleanup.deletedFiles;
+  if (!opts.quiet && (totalCleaned > 0 || swarmCleanup.cleanedExcludes > 0)) {
+    console.log(
+      `Cleaned Swarm CLI rules from ${totalCleaned} workspace GEMINI.md file(s) (${swarmCleanup.deletedFiles} deleted, ${swarmCleanup.cleanedFiles} stripped, ${swarmCleanup.cleanedExcludes} git exclude(s) removed).`,
+    );
+  }
 }
 
 function parseMcpConfigTools(rawTools) {
@@ -6759,6 +7086,7 @@ function isDirectExecution() {
 }
 
 export {
+  applyRulesProfileToCopiedPluginDir,
   detectInstalledRulesProfile,
   extractPinnedHookNodePath,
   extractSessionStartNodeArgs,
@@ -6775,6 +7103,7 @@ export {
   renderWindowsCmdShim,
   renderWindowsPs1Shim,
   resolveNodeCommandForPlugin,
+  resolveWindowsPs1NodeExecutable,
   writeFileAtomically,
 };
 

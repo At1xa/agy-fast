@@ -59,7 +59,7 @@ $__agyFastState = @{ ExitCode = 0 }
   }
 
   $subcommands = @("install", "update", "config", "mcp", "mcp-config", "swarm-brief", "uninstall", "status", "doctor")
-  $valueFlags = @("--target", "--project", "--bin-shim-dir", "--auto-update", "--interval", "--channel", "--repo", "--edits-format", "--tool-loading", "--profile", "--rules-profile", "--node-path", "--spill", "--skip-version", "--host", "--tools", "--schema-compat")
+  $valueFlags = @("--target", "--project", "--bin-shim-dir", "--auto-update", "--interval", "--channel", "--repo", "--edits-format", "--tool-loading", "--profile", "--rules-profile", "--node-path", "--spill", "--swarm-rules", "--skip-version", "--host", "--tools", "--schema-compat")
   $hasSubcmd = $false
   $subcmd = ""
   $expectVal = $false

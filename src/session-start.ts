@@ -17,6 +17,7 @@ import {
   resolveSessionWorkspaceDir,
   type SessionIdentityPayload,
 } from "./utils/session-workspace.js";
+import { syncWorkspaceSwarmRules } from "./utils/swarm-rules.js";
 import {
   consumeSnapshotUpdateNotice,
   readInstalledVersion,
@@ -189,6 +190,14 @@ async function main(): Promise<void> {
     if (!snapshot) {
       writeAndExit("{}\n");
       return;
+    }
+
+    if (!isSubagentSession(payload)) {
+      await syncWorkspaceSwarmRules({
+        workspaceDir,
+        pluginDir,
+        env: process.env,
+      }).catch(() => {});
     }
 
     const ruleLimitNotice = formatRuleLimitNotice(oversizedRuleFiles);

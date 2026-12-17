@@ -17,7 +17,7 @@ export function detectInstalledRulesProfile(content: string | null | undefined):
 }
 
 /**
- * Compact (~2.1 KB vs ~7.6 KB default) Antigravity plugin rules preset (`--rules-profile compact`).
+ * Compact (~2.5 KB vs ~7.6 KB default) Antigravity plugin rules preset (`--rules-profile compact`).
  * Drops duplicated Quick Schemas while preserving all core safety, anti-blind-read,
  * unique-target omit-bounds, image TTFT, corruption circuit-breaker, and Swarm CLI guardrails.
  */
@@ -41,7 +41,7 @@ export function renderCompactPluginRules(): string {
     "",
     "## 3. Images & Subagents",
     "- **`>150k` / bulk images**: Delegate image audits to a subagent returning text-only findings.",
-    '- **Subagents / Swarm**: Brief `quick_outline(mode: "skeleton")`/`batch_search` before large files + `agy-fast-mcp --cli <search|outline|slice|edit|check>`.',
+    "- **Subagents / Swarm (no MCP/rules)**: In every read/edit/QA brief, pass `agy-fast-mcp --cli <search|outline|slice|edit|check>` (never MCP names alone; `outline --skeleton`/`search` first).",
     "",
     "> Personal overrides: `rules/AGENTS.local.md` (`---\\ntrigger: always_on\\n---`, preserved on updates).",
     "",

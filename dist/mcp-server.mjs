@@ -21896,6 +21896,7 @@ ${hints.join("\n")}` : baseBody;
     return {
       notRun: false,
       isFailFastStop: false,
+      isCollapsedPass: false,
       passed: Boolean(passed),
       spec,
       echoCmd,
@@ -22039,7 +22040,9 @@ ${hints.join("\n")}` } : rawPrepared;
       });
       const initialRawChars = initialRawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const initialRawBytes = initialRawEntries.reduce((sum, e) => sum + e.byteSize, 0);
-      const needsFailFastCollapse = initialRawChars > availChars || initialRawBytes > availBytes;
+      const overflowChars = initialRawChars > availChars;
+      const overflowBytes = initialRawBytes > availBytes;
+      const needsFailFastCollapse = overflowChars || overflowBytes;
       const failures = initialRawEntries.map(
         (entry) => !entry.notRun && !entry.isFailFastStop && !entry.passed
       );
@@ -22057,15 +22060,23 @@ ${hints.join("\n")}` } : rawPrepared;
             byteSize: Buffer.byteLength(compactLine, "utf8")
           };
         }
-        if (hasFullFailure && !entry.notRun && !entry.isFailFastStop && entry.passed && entry.rawBody !== "(no output)") {
-          const compactPass = `${entry.headerLine}: passed (${entry.byteSize} B output collapsed)`;
+        if (hasFullFailure && !entry.notRun && !entry.isFailFastStop && entry.passed) {
+          const hasOutput = entry.rawBody !== "(no output)";
+          const outputBytes = hasOutput ? Buffer.byteLength(entry.rawBody, "utf8") : 0;
+          const compactBody = hasOutput ? `passed (${outputBytes} B output collapsed)` : "passed (no output)";
+          const compactPass = `${entry.headerLine}: ${compactBody}`;
           const compactPassBytes = Buffer.byteLength(compactPass, "utf8");
-          if (compactPass.length < entry.charSize || compactPassBytes < entry.byteSize) {
+          const shrinksChars = compactPass.length < entry.charSize;
+          const shrinksBytes = compactPassBytes < entry.byteSize;
+          if (shrinksChars || overflowBytes && !overflowChars && shrinksBytes) {
             truncated = true;
-            fullModeTruncated = true;
+            if (hasOutput) {
+              fullModeTruncated = true;
+            }
             return {
               ...entry,
-              rawBody: `passed (${entry.byteSize} B output collapsed)`,
+              isCollapsedPass: true,
+              rawBody: compactBody,
               fullBlock: compactPass,
               charSize: compactPass.length,
               byteSize: compactPassBytes
@@ -22111,7 +22122,7 @@ ${hints.join("\n")}` } : rawPrepared;
         }
         truncated = true;
         fullModeTruncated = true;
-        if (entry.isFailFastStop || hasFullFailure && entry.passed) {
+        if (entry.isFailFastStop || entry.isCollapsedPass || hasFullFailure && entry.passed) {
           return fit(entry.headerLine);
         }
         let prefix = formatCmdHeaderPrefix(
@@ -23568,7 +23579,7 @@ function isOutlineOrSliceErrorSection(sec) {
   if (/^## (?:Outline|Skeleton|Symbols): [^\n]*\nERROR: /.test(sec)) {
     return true;
   }
-  if (/^## Symbols: [^\n]*\n--- Symbol '[^'\n]+' NOT FOUND ---/.test(sec) && !SYMBOLS_VALID_BLOCK_RE.test(sec)) {
+  if (/^## Symbols: [^\n]*\n--- Symbol '[^\n]+' NOT FOUND ---/.test(sec) && !SYMBOLS_VALID_BLOCK_RE.test(sec)) {
     return true;
   }
   return /^## Slice: [^\n]*\nERROR: /.test(sec) && !SLICE_VALID_BLOCK_RE.test(sec);
@@ -24973,7 +24984,7 @@ function readSavedEditsFormatSync(env = process.env) {
 }
 
 // src/mcp-server-core.ts
-var SERVER_VERSION = "0.3.5";
+var SERVER_VERSION = "0.4.0";
 var DEFAULT_PLUGIN_ROOT = path17.resolve(
   path17.dirname(fileURLToPath2(import.meta.url)),
   ".."

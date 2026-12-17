@@ -48,6 +48,10 @@ interface ShimHelpers {
   renderPosixShimWrapper: (targetScriptPath: string) => string;
   renderWindowsCmdShim: (targetScriptPath: string) => string;
   renderWindowsPs1Shim: (targetScriptPath: string, nodeExecutable?: string | null) => string;
+  resolveWindowsPs1NodeExecutable: (
+    explicitNodePath?: string,
+    env?: NodeJS.ProcessEnv,
+  ) => Promise<string | null>;
   writeFileAtomically: (
     filePath: string,
     content: string,
@@ -1339,6 +1343,37 @@ describe("installer --bin-shim", () => {
       assert.throws(() => helpers.renderWindowsPs1Shim(bad), /Unsafe character/);
       assert.throws(() => helpers.renderWindowsPs1Shim(asciiTarget, bad), /Unsafe character/);
     }
+
+    // 4b. resolveWindowsPs1NodeExecutable honors saved config.json nodePath, AGY_FAST_NODE_PATH, and explicit override
+    const ps1CfgCache = path.join(tmpRoot, "case-ps1-node-cache");
+    await fs.mkdir(ps1CfgCache, { recursive: true });
+    await fs.writeFile(
+      path.join(ps1CfgCache, "config.json"),
+      JSON.stringify({ nodePath: "node" }),
+      "utf8",
+    );
+    const savedNodeRes = await helpers.resolveWindowsPs1NodeExecutable("", {
+      ...process.env,
+      AGY_FAST_CACHE_DIR: ps1CfgCache,
+      AGY_FAST_NODE_PATH: "",
+    });
+    assert.equal(
+      savedNodeRes,
+      null,
+      "Saved config.json nodePath='node' must produce portable $nodeBin = 'node' in .ps1 shims",
+    );
+    const explicitOverrideRes = await helpers.resolveWindowsPs1NodeExecutable(process.execPath, {
+      ...process.env,
+      AGY_FAST_CACHE_DIR: ps1CfgCache,
+      AGY_FAST_NODE_PATH: "node",
+    });
+    assert.equal(explicitOverrideRes, process.execPath);
+    const envOverrideRes = await helpers.resolveWindowsPs1NodeExecutable("", {
+      ...process.env,
+      AGY_FAST_CACHE_DIR: ps1CfgCache,
+      AGY_FAST_NODE_PATH: process.execPath,
+    });
+    assert.equal(envOverrideRes, process.execPath);
 
     // 5. Live Windows PowerShell execution & guard tests
     if (IS_WIN) {

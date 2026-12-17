@@ -1780,6 +1780,7 @@ describe("installer", () => {
         toolProfile: "full",
         rulesProfile: "default",
         spill: true,
+        swarmRules: false,
       });
       assert.deepEqual(setJson.envOverrides, {});
       assert.match(
@@ -1839,6 +1840,7 @@ describe("installer", () => {
         toolProfile: "full",
         rulesProfile: "default",
         spill: true,
+        swarmRules: false,
       });
       assert.deepEqual(JSON.parse(await fs.readFile(statePath, "utf8")), {
         lastCheckAt: "2026-06-03T10:00:00Z",
@@ -4015,6 +4017,11 @@ describe("installer", () => {
 
   it("supports --rules-profile default|compact across install, config, reset, doctor, env overrides, and mcp-config --rules (#194)", async () => {
     const installerMod = (await import(pathToFileURL(INSTALL_SCRIPT).href)) as {
+      applyRulesProfileToCopiedPluginDir: (
+        pluginDir: string,
+        rulesProfile?: string,
+        opts?: { defaultSourcePath?: string | null },
+      ) => Promise<{ applied: boolean; reason: string | null; profile?: string }>;
       renderCompactPluginRules: () => string;
     };
     const compactText = installerMod.renderCompactPluginRules();
@@ -4035,6 +4042,8 @@ describe("installer", () => {
     assert.match(compactText, /Omit `startLine`\/`endLine` on unique targets/);
     assert.match(compactText, />150k/);
     assert.match(compactText, /agy-fast-mcp --cli/);
+    assert.match(compactText, /no MCP\/rules/);
+    assert.match(compactText, /never MCP names alone/);
 
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-rules-profile-"));
     try {
@@ -4133,6 +4142,35 @@ describe("installer", () => {
       );
       assert.notEqual(invalidProfile.status, 0);
       assert.match(invalidProfile.stderr, /expected: default \| compact/);
+
+      // 6. Syncing compact rules from a compact primary propagates its sibling .rules-default.md backup to isolated copies
+      const compactPrimary = path.join(tmp, "compact-primary");
+      const isolatedCopy = path.join(tmp, "isolated-copy");
+      await fs.mkdir(path.join(compactPrimary, "rules"), { recursive: true });
+      await fs.mkdir(path.join(compactPrimary, "scripts"), { recursive: true });
+      await fs.mkdir(path.join(isolatedCopy, "rules"), { recursive: true });
+      await fs.writeFile(path.join(isolatedCopy, "plugin.json"), '{"name":"agy-fast"}', "utf8");
+      await fs.writeFile(path.join(compactPrimary, "rules", "AGENTS.md"), compactText, "utf8");
+      await fs.writeFile(path.join(compactPrimary, "scripts", ".rules-default.md"), defaultSource, "utf8");
+      await fs.writeFile(path.join(isolatedCopy, "rules", "AGENTS.md"), compactText, "utf8");
+
+      const isoCompactRes = await installerMod.applyRulesProfileToCopiedPluginDir(
+        isolatedCopy,
+        "compact",
+        { defaultSourcePath: path.join(compactPrimary, "rules", "AGENTS.md") },
+      );
+      assert.equal(isoCompactRes.applied, true);
+      assert.equal(
+        await fs.readFile(path.join(isolatedCopy, "scripts", ".rules-default.md"), "utf8"),
+        defaultSource,
+      );
+      const isoRestoreRes = await installerMod.applyRulesProfileToCopiedPluginDir(
+        isolatedCopy,
+        "default",
+        { defaultSourcePath: path.join(compactPrimary, "rules", "AGENTS.md") },
+      );
+      assert.equal(isoRestoreRes.applied, true);
+      assert.equal(await fs.readFile(path.join(isolatedCopy, "rules", "AGENTS.md"), "utf8"), defaultSource);
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }
