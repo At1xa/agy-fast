@@ -3049,6 +3049,21 @@ async function resolveEffectiveToolLoading(explicitOverride = "") {
   return parseToolLoadingValue(cfg.toolLoading) || "eager";
 }
 
+// agy 1.5.25+ drops ACP tools that mcp_config.json marks eager: they land in
+// neither the eager list nor the lazy list. Only a real copy can differ from
+// the Desktop/IDE install (a symlink shares that file). An explicit
+// --tool-loading, AGY_FAST_TOOL_LOADING, or a saved toolLoading still wins.
+function isolatedAcpToolLoading(isolated, requested, installOpts = {}, savedToolLoading = "") {
+  if (!isolated?.label?.startsWith("T3 Code ACP")) return requested;
+  const copiedProfile =
+    process.platform === "win32" || process.env.AGY_FAST_FORCE_ISOLATED_COPY === "1";
+  if (!copiedProfile || installOpts.useLink) return requested;
+  if (installOpts.toolLoading) return requested;
+  if (parseToolLoadingValue(process.env.AGY_FAST_TOOL_LOADING || "")) return requested;
+  if (parseToolLoadingValue(savedToolLoading)) return requested;
+  return "lazy";
+}
+
 async function resolveEffectiveNodePath(explicitOverride = "", env = process.env) {
   const explicit = parseNodePathValue(explicitOverride, env);
   if (explicit) return explicit;
@@ -3144,19 +3159,11 @@ async function copiedPluginSkipReason(pluginDir) {
   return null;
 }
 
-async function applyToolLoadingToCopiedPluginDir(
-  pluginDir,
-  mode,
-  profile = "full",
-  nodeCommand = null,
-) {
-  const reason = await copiedPluginSkipReason(pluginDir);
-  if (reason) return { applied: false, reason };
-  const mcpPath = path.join(pluginDir, "mcp_config.json");
-  const cfg = await readJsonSafe(mcpPath);
-  if (!cfg?.mcpServers?.fast || typeof cfg.mcpServers.fast !== "object") {
-    return { applied: false, reason: "invalid-mcp-config" };
+function formatMcpConfigForMode(rawCfg, mode, profile = "full", nodeCommand = null) {
+  if (!rawCfg?.mcpServers?.fast || typeof rawCfg.mcpServers.fast !== "object") {
+    return null;
   }
+  const cfg = structuredClone(rawCfg);
   const effectiveProfile = parseToolProfileValue(profile) || "full";
   const enabledTools = TOOL_PROFILES[effectiveProfile] || EXPECTED_MCP_TOOLS;
 
@@ -3192,8 +3199,31 @@ async function applyToolLoadingToCopiedPluginDir(
     }
     cfg.mcpServers.fast.tools = toolsMap;
   }
+  return `${JSON.stringify(cfg, null, 2)}\n`;
+}
+
+async function applyToolLoadingToCopiedPluginDir(
+  pluginDir,
+  mode,
+  profile = "full",
+  nodeCommand = null,
+) {
+  const reason = await copiedPluginSkipReason(pluginDir);
+  if (reason) return { applied: false, reason };
+  const mcpPath = path.join(pluginDir, "mcp_config.json");
+  const effectiveProfile = parseToolProfileValue(profile) || "full";
+  const enabledTools = TOOL_PROFILES[effectiveProfile] || EXPECTED_MCP_TOOLS;
+  const formatted = formatMcpConfigForMode(
+    await readJsonSafe(mcpPath),
+    mode,
+    effectiveProfile,
+    nodeCommand,
+  );
+  if (!formatted) {
+    return { applied: false, reason: "invalid-mcp-config" };
+  }
   const tmpPath = `${mcpPath}.tmp.${process.pid}.${Date.now()}`;
-  await fs.writeFile(tmpPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
+  await fs.writeFile(tmpPath, formatted, "utf8");
   try {
     await fs.rename(tmpPath, mcpPath);
   } catch {
@@ -3737,7 +3767,11 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   await assertRemovableTarget(isolated.pluginDir, isoStat);
   const { preserved: preservedIsoLocalRules, skipped: skippedIsoLocalRules } =
     await snapshotLocalRuleFiles(isolated.pluginDir);
-  const shouldCopyIsolated = process.platform === "win32" && !opts.useLink;
+  // Windows copies isolated profiles because agy.exe skips junctions. Tests set
+  // AGY_FAST_FORCE_ISOLATED_COPY=1 to exercise that copy path on other platforms.
+  const shouldCopyIsolated =
+    !opts.useLink &&
+    (process.platform === "win32" || process.env.AGY_FAST_FORCE_ISOLATED_COPY === "1");
   // On Windows, copy isolated profiles as real directories because Go's os.ReadDir()
   // in agy.exe skips NTFS junctions inside config/plugins/ (DirEntry.IsDir() === false).
   // Seed primary rules/*.local.md missing from the isolated profile without overwriting
@@ -3753,10 +3787,19 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   let migratedToPrimary = { restored: [], keptExisting: [] };
   let seededFromPrimary = { restored: [], keptExisting: [] };
   const configureIsolatedCopy = async () => {
-    if (opts.effectiveToolLoading || opts.effectiveToolProfile || opts.effectiveNodeCommand) {
+    const savedToolLoading = parseToolLoadingValue(
+      (await readJsonSafe(path.join(getUpdaterCacheDir(), "config.json")))?.toolLoading,
+    );
+    const isolatedToolLoading = isolatedAcpToolLoading(
+      isolated,
+      opts.effectiveToolLoading || "eager",
+      opts,
+      savedToolLoading,
+    );
+    if (isolatedToolLoading || opts.effectiveToolProfile || opts.effectiveNodeCommand) {
       await applyToolLoadingToCopiedPluginDir(
         isolated.pluginDir,
-        opts.effectiveToolLoading || "eager",
+        isolatedToolLoading,
         opts.effectiveToolProfile || "full",
         opts.effectiveNodeCommand || null,
       );
@@ -5978,11 +6021,18 @@ async function runConfig(opts) {
     if (applyRes.applied) {
       const isGlobalTarget = !opts.isProject && !opts.isCustomTarget;
       if (isGlobalTarget && !opts.skipAcp) {
+        const savedToolLoading = parseToolLoadingValue(cfg?.toolLoading || "");
         const isolatedTargets = await discoverIsolatedPluginDirs(resolvedDst);
         for (const iso of isolatedTargets) {
+          const isoToolLoading = isolatedAcpToolLoading(
+            iso,
+            targetToolLoading,
+            opts,
+            savedToolLoading,
+          );
           await applyToolLoadingToCopiedPluginDir(
             iso.pluginDir,
-            targetToolLoading,
+            isoToolLoading,
             targetToolProfile,
             resolvedNode.command,
           );
@@ -6440,6 +6490,9 @@ async function runUpdate(opts) {
       const effectiveNodeCommand =
         resolvedUpdateNodeCommand ||
         resolveNodeCommandForPlugin({ modeOrPath: effectiveNodePathForUpdate }).command;
+      const savedToolLoading = parseToolLoadingValue(
+        (await readJsonSafe(path.join(getUpdaterCacheDir(), "config.json")))?.toolLoading,
+      );
       for (const isolated of isolatedTargets) {
         const info = await inspectIsolatedPluginDir(isolated);
         const resolvedLinkTarget =
@@ -6452,7 +6505,7 @@ async function runUpdate(opts) {
           resolvedLinkTarget !== null &&
           toComparePath(resolvedLinkTarget) === linkTargetCompare;
         let alreadySyncedCopy =
-          process.platform === "win32" &&
+          (process.platform === "win32" || process.env.AGY_FAST_FORCE_ISOLATED_COPY === "1") &&
           parsed.status === "up-to-date" &&
           !opts.force &&
           !opts.toolLoading &&
@@ -6474,8 +6527,25 @@ async function runUpdate(opts) {
                 fs.readFile(path.join(linkTarget, "rules", "AGENTS.md")),
                 fs.readFile(path.join(isolated.pluginDir, "rules", "AGENTS.md")),
               ]);
+            const isoToolLoading = isolatedAcpToolLoading(
+              isolated,
+              effectiveToolLoading,
+              opts,
+              savedToolLoading,
+            );
+            let expectedMcpBuf = primaryMcpBuf;
+            if (isoToolLoading !== effectiveToolLoading) {
+              const formatted = formatMcpConfigForMode(
+                JSON.parse(primaryMcpBuf.toString("utf8")),
+                isoToolLoading,
+                effectiveToolProfile,
+                effectiveNodeCommand,
+              );
+              expectedMcpBuf = formatted ? Buffer.from(formatted, "utf8") : null;
+            }
             alreadySyncedCopy =
-              primaryMcpBuf.equals(isoMcpBuf) &&
+              expectedMcpBuf !== null &&
+              expectedMcpBuf.equals(isoMcpBuf) &&
               primaryHooksBuf.equals(isoHooksBuf) &&
               primaryRulesBuf.equals(isoRulesBuf);
           } catch {
@@ -7092,10 +7162,12 @@ export {
   detectInstalledRulesProfile,
   extractPinnedHookNodePath,
   extractSessionStartNodeArgs,
+  formatMcpConfigForMode,
   getDefaultBinShimDirs,
   inspectBinShim,
   isInsideNodeModules,
   isPowerShellExecutionPolicyPermissive,
+  isolatedAcpToolLoading,
   parseRulesProfileValue,
   parseShimWrapper,
   probeWindowsPowerShellExecutionPolicy,
